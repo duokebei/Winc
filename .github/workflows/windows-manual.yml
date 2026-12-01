@@ -19,7 +19,7 @@ jobs:
   # fails unless all six exist. The Darwin ones need Apple's SDK, so this job cannot be dropped.
   remote-servers:
     name: Remote servers
-    runs-on: macos-26
+    runs-on: macos-15
     timeout-minutes: 40
     defaults:
       run:
