@@ -1,4 +1,4 @@
-name: Release
+name: build-windows
 
 # Coordinate shared inputs and native builds in the source ref's context. Artifacts are the only
 # output: this workflow creates no tag and no release.
