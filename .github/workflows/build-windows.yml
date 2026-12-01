@@ -48,14 +48,13 @@ jobs:
       - name: Check the remote servers
         run: |
           for binary in target/remote-server/winc-server-Linux-x86_64 target/remote-server/winc-server-Linux-aarch64; do
-            # ELF: cross-built for Linux and only uploaded to hosts.
             file -b "$binary" | grep -q '^ELF 64-bit'
           done
           darwin=target/remote-server/winc-server-Darwin
           file -b "$darwin-arm64" | grep -q 'Mach-O 64-bit executable arm64'
           file -b "$darwin-x86_64" | grep -q 'Mach-O 64-bit executable x86_64'
-          # An empty input ends the server at once; a killed or failed process would not exit 0.
-          "$darwin-arm64" </dev/null
+          # This runner is x86_64, so only the matching architecture can be executed.
+          "$darwin-x86_64" </dev/null
       - uses: actions/upload-artifact@v7
         with:
           name: remote-servers
