@@ -1,0 +1,169 @@
+name: Build · Windows (unsigned)
+
+# Manual-only Windows build for forks: no code signing, no release environment,
+# no publishing. Products (NSIS setup, MSI, portable zip) are uploaded as
+# Actions artifacts.
+on:
+  workflow_dispatch:
+    inputs:
+      arch:
+        description: "Windows architecture to build"
+        type: choice
+        options: [x64, arm64]
+        default: x64
+      verify_installers:
+        description: "Install the built packages on the runner to verify them (slower)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: 0
+  # Never sign anything: package.ps1 then omits the NSIS sign hook and leaves
+  # certificateThumbprint empty, so sign.ps1 returns immediately.
+  WINDOWS_SIGNING_PROVIDER: none
+
+jobs:
+  windows:
+    name: Windows ${{ inputs.arch }}
+    # windows-11-arm needs a public repository; x64 also works on private forks.
+    runs-on: ${{ inputs.arch == 'arm64' && 'windows-11-arm' || 'windows-2022' }}
+    timeout-minutes: 120
+    env:
+      ARCH: ${{ inputs.arch }}
+      PLATFORM: windows-${{ inputs.arch }}
+      TARGET: ${{ inputs.arch == 'arm64' && 'aarch64-pc-windows-msvc' || 'x86_64-pc-windows-msvc' }}
+      WATCH_TARGET: ${{ inputs.arch == 'arm64' && 'aarch64-unknown-linux-musl' || 'x86_64-unknown-linux-musl' }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Validate architecture
+        run: '[[ "$ARCH" == arm64 || "$ARCH" == x64 ]]'
+
+      - uses: ./.github/actions/build-setup
+        with:
+          target: ${{ env.TARGET }}
+          source-sha: ${{ github.sha }}
+
+      - name: Resolve version
+        id: version
+        run: echo "version=$(node release/common/version.mjs)" >> "$GITHUB_OUTPUT"
+
+      # The app embeds an Ed25519 public key and expects its appcast to be signed by the
+      # matching seed, so release/common/config.mjs cannot run without one. A fork has no
+      # winc.si release key; use the secret when present, otherwise mint a throwaway key
+      # for this build only. The appcast is then signed and self-consistent, but the build
+      # ships with update checks disabled (see below), so it is never consulted.
+      - name: Provide an update signing key
+        env:
+          IMPORTED_KEY: ${{ secrets.WINC_UPDATE_PRIVATE_KEY }}
+        run: |
+          if [[ -n "$IMPORTED_KEY" ]]; then
+            printf 'WINC_UPDATE_PRIVATE_KEY=%s\n' "$IMPORTED_KEY" >> "$GITHUB_ENV"
+          else
+            key="$(node -e 'process.stdout.write(require("node:crypto").randomBytes(32).toString("base64"))')"
+            printf 'WINC_UPDATE_PRIVATE_KEY=%s\n' "$key" >> "$GITHUB_ENV"
+            echo "::notice::No WINC_UPDATE_PRIVATE_KEY secret; this build uses an ephemeral update key"
+          fi
+
+      # The upstream release builds the six remote servers on macOS and Windows runners.
+      # Here everything buildable without Apple's SDK is built locally instead.
+      - name: Compile remote servers
+        run: cargo xtask server
+
+      # Upstream's servers.mjs requires all six systems, including two only a Mac can
+      # link. Record just the servers built above; macOS hosts are then unavailable.
+      - name: Record remote servers
+        run: |
+          node --input-type=module <<'JS'
+          import { appendFileSync, readdirSync, readFileSync, statSync } from 'node:fs';
+          import { createHash } from 'node:crypto';
+          const dir = 'target/remote-server';
+          const entries = readdirSync(dir)
+            .filter((name) => name.startsWith('winc-server-'))
+            .sort()
+            .map((name) => {
+              const file = `${dir}/${name}`;
+              if (!statSync(file).isFile()) return null;
+              const content = readFileSync(file);
+              const sha = createHash('sha256').update(content).digest('hex');
+              return `${name.slice('winc-server-'.length)}:${content.length}:${sha}`;
+            })
+            .filter(Boolean);
+          if (!entries.length) throw new Error('no remote servers were built');
+          const manifest = entries.join(' ');
+          appendFileSync(process.env.GITHUB_ENV, `WINC_REMOTE_SERVERS=${manifest}\n`);
+          appendFileSync(process.env.GITHUB_STEP_SUMMARY, `Remote servers: ${manifest}\n`);
+          JS
+
+      # Thumbprint stays empty, so nothing is signed.
+      - name: Configure build
+        run: node release/common/config.mjs --output "$RUNNER_TEMP/build-config.json"
+
+      # config.mjs always exports the update channel and public key, so an unsigned fork
+      # build would check winc.si, reject its appcast against the ephemeral key above, and
+      # report a signature error to the user. An empty value is what option_env! reads as
+      # unset, so blanking both makes updates::start() return false: the build simply has
+      # no update checks. package.ps1 only needs version and msiVersion from the file.
+      - name: Disable update checks
+        run: |
+          printf 'WINC_UPDATE_CHANNELS=\nWINC_UPDATE_PUBLIC_KEY=\n' >> "$GITHUB_ENV"
+          echo "Update checks are disabled in this build." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Compile
+        run: |
+          cargo build --release --locked --target "$TARGET" -p winc -p winc-pty
+          cargo xtask icons "target/$TARGET/release/bundle/icons"
+
+      - name: Compile WSL file watcher
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+        run: |
+          rustup target add "$WATCH_TARGET"
+          cargo build --release --locked --target "$WATCH_TARGET" -p winc-watch
+
+      - name: Fetch console host
+        shell: pwsh
+        run: ./release/windows/conpty.ps1 -Destination "target/$env:TARGET/release" -Target $env:TARGET
+
+      - name: Install native packaging tools
+        shell: pwsh
+        run: |
+          choco install nsis --version=3.11 --allow-downgrade --yes --no-progress
+          choco install wixtoolset --version=3.14.1 --allow-downgrade --yes --no-progress
+
+      - name: Bundle NSIS and MSI installers
+        run: pwsh -NoProfile -File release/windows/package.ps1 -Phase installers -Target "$TARGET"
+
+      - name: Package portable
+        shell: pwsh
+        run: ./release/windows/package.ps1 -Phase portable -Target $env:TARGET
+
+      - name: Sign the update feed
+        run: node release/common/sign-updates.mjs --platform "$PLATFORM" --bundle "target/$TARGET/release/bundle"
+
+      - name: Verify installers and native updates
+        if: inputs.verify_installers
+        shell: pwsh
+        run: ./release/windows/verify.ps1 -Target $env:TARGET
+
+      - name: Stage release assets
+        run: |
+          node release/common/collect-assets.mjs --platform "$PLATFORM" \
+            --bundle "target/$TARGET/release/bundle" --out "$RUNNER_TEMP/release-assets"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: winc-windows-${{ inputs.arch }}-${{ steps.version.outputs.version }}-unsigned
+          path: ${{ runner.temp }}/release-assets
+          compression-level: 0
+          if-no-files-found: error
+          overwrite: true
