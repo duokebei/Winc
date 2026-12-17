@@ -21,6 +21,9 @@ pub use dir::{Entry, ReadDir, read_dir};
 pub use open::{Handle, Opened, open};
 pub use save::{BeforeReplace, SaveError, SaveOptions, save};
 
+/// 远端文件一次读取最多返回的字节数（1 MiB）；分块读取远端文件时每块取这一长度，往返次数最少。
+pub const MAX_READ: u32 = remote::MAX_READ;
+
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -149,6 +152,11 @@ impl Metadata {
     /// 是否为普通文件。
     pub fn is_file(&self) -> bool {
         self.kind.is_file()
+    }
+
+    /// 是否可作为程序运行：要求普通文件，Unix 上还须有执行权限位。
+    pub fn is_executable(&self) -> bool {
+        self.is_file() && self.unix.is_none_or(|unix| unix.mode & 0o111 != 0)
     }
 
     /// 是否为目录。

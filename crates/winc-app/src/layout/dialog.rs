@@ -26,8 +26,8 @@ pub const REBASE_PILL_W: f32 = 84.0;
 const REBASE_ROWS: usize = 10;
 /// 交互式变基信息框的高度（逻辑像素）：容纳约四行文字。
 const REBASE_MESSAGE_H: f32 = 84.0;
-/// 编辑提交说明的信息框高度（逻辑像素）：容纳约六行文字。
-const REWORD_MESSAGE_H: f32 = 124.0;
+/// 编辑提交说明的信息框高度（逻辑像素）：容纳约十行文字，常见的提交说明无需滚动。
+const REWORD_MESSAGE_H: f32 = 212.0;
 /// 交互式变基上移、下移按钮的边长（逻辑像素）。
 const REBASE_MOVE: f32 = 28.0;
 
@@ -56,7 +56,7 @@ pub enum DialogPart {
     RebaseUp,
     /// 把选中的行下移。
     RebaseDown,
-    /// 「基于」的分支菜单。
+    /// 展开分支选择器或远程菜单的字段。
     Base,
     /// 输入框右端的选择按钮：「位置」的选目录，连接对话框中密钥文件的选文件。
     Change,
@@ -66,6 +66,8 @@ pub enum DialogPart {
     NewWindow,
     /// 新建分支的「创建后签出」。
     Checkout,
+    /// 新建分支的「跟踪所选远程分支」。
+    Track,
 }
 
 /// 新建工作树对话框的整套几何；绘制、悬停和点击都从这里取位置。
@@ -93,7 +95,7 @@ pub struct DialogLayout {
     pub labels: Vec<Rect>,
     /// 分支名的输入框。
     pub branch: Rect,
-    /// 「基于」的分支菜单。
+    /// 展开分支选择器或远程菜单的字段。
     pub base: Rect,
     /// 「位置」：只读的目录，和它右端选目录的按钮（新建工作树才有）。
     pub location: Option<(Rect, Rect)>,
@@ -428,10 +430,14 @@ impl DialogLayout {
         }
     }
 
-    /// 计算克隆仓库对话框的几何：地址和位置两行，版式与询问对话框相同。
-    pub fn clone_form(window: Rect) -> Self {
-        let mut layout = Self::question(window, 0, 0, 2, false);
-        let rect = std::mem::take(&mut layout.second);
+    /// 计算克隆仓库对话框的几何：地址、名称和位置三行，版式与询问对话框相同。
+    ///
+    /// 主按钮克隆中显示「正在克隆…」，按字定宽：`confirm_w` 是这一帧的按钮宽度，不足标准宽度时
+    /// 取标准宽度。
+    pub fn clone_form(window: Rect, confirm_w: f32) -> Self {
+        let mut layout = Self::question(window, 0, 0, 3, false);
+        layout.widen_confirm(confirm_w);
+        let rect = std::mem::take(&mut layout.third);
         let change = Rect::new(
             rect.right() - 2.0 - DIALOG_CHANGE_W,
             rect.y + 2.0,
@@ -439,6 +445,54 @@ impl DialogLayout {
             rect.h - 4.0,
         );
         layout.location = Some((rect, change));
+        layout
+    }
+
+    /// 计算从 Git 安装插件对话框的几何：上方左对齐标签 + 全宽输入框，紧凑对称。
+    pub fn plugin_git_form(window: Rect, confirm_w: f32) -> Self {
+        let w = 460.0_f32.min(window.w - SETTINGS_MARGIN * 2.0).max(0.0);
+        let inner = (w - SETTINGS_PAD * 2.0).max(0.0);
+        let x = SETTINGS_PAD;
+        let header = Rect::new(0.0, 0.0, w, SETTINGS_HEADER);
+        let close = Rect::new(
+            w - 12.0 - BUTTON,
+            (SETTINGS_HEADER - BUTTON) / 2.0,
+            BUTTON,
+            BUTTON,
+        );
+        let label = Rect::new(x, header.bottom(), inner, 18.0);
+        let field = Rect::new(x, label.bottom() + 6.0, inner, DIALOG_FIELD_H);
+        let y = field.bottom() + 18.0;
+        let confirm = Rect::new(
+            x + inner - DIALOG_BUTTON_W,
+            y,
+            DIALOG_BUTTON_W,
+            SETTINGS_CONTROL_H,
+        );
+        let cancel = Rect::new(
+            confirm.x - 8.0 - DIALOG_BUTTON_W,
+            y,
+            DIALOG_BUTTON_W,
+            SETTINGS_CONTROL_H,
+        );
+        let h = confirm.bottom() + SETTINGS_PAD;
+        let room = (window.h - h).max(0.0);
+        let (dx, dy) = (
+            (window.x + (window.w - w) / 2.0).round(),
+            (window.y + room * 0.42).round(),
+        );
+        let at = |r: Rect| Rect::new(r.x + dx, r.y + dy, r.w, r.h);
+        let mut layout = DialogLayout {
+            card: at(Rect::new(0.0, 0.0, w, h)),
+            header: at(header),
+            close: at(close),
+            labels: vec![at(label)],
+            branch: at(field),
+            cancel: at(cancel),
+            confirm: at(confirm),
+            ..DialogLayout::default()
+        };
+        layout.widen_confirm(confirm_w);
         layout
     }
 

@@ -1,7 +1,7 @@
 # Releasing winc
 
 Every merge into `main` is a release. It creates the annotated tag `v<version>`, explicitly
-dispatches the Release workflow on that tag, builds five native targets, and assembles one
+dispatches the Release workflow on that tag, builds six native targets, and assembles one
 **draft** GitHub Release. A maintainer reviews and publishes the draft. No platform job uploads
 directly to a Release.
 
@@ -14,16 +14,15 @@ of releasing it again. To retry a failed build, rerun the Release workflow on th
 | Path | Contents |
 | --- | --- |
 | `.github/workflows/release-tag.yml` | Tags each merge into `main` and starts the Release workflow |
-| `.github/workflows/release.yml` | Entry point: prepare, the five platform builds, and the draft |
+| `.github/workflows/release.yml` | Entry point: prepare, the six platform builds, and the draft |
 | `.github/workflows/release-arch-repo.yml` | Stages the signed Arch repository after a stable release is published |
-| `.github/workflows/release-winget.yml` | Opens the winget-pkgs pull request after a stable release is published |
 | `.github/workflows/release-{prepare,macos,linux,windows}.yml` | Reusable jobs called by `release.yml` |
 | `.github/actions/build-setup/` | Shared source check and toolchain setup; pins the release Rust version |
 | `release/macos/` | `package.sh` (app, dmg, appcast), `verify.sh`, and Apple signing setup |
 | `release/linux/` | `package.sh` (AppImage and deb), the glibc baseline (`baseline.*`), pinned packaging tools, desktop entry and AppRun |
 | `release/linux/arch/` | Arch package recipe, repository staging and installer template |
-| `release/windows/` | `package.ps1` (NSIS, MSI, portable zip), `sign.ps1`, `verify.ps1`, installer templates |
-| `release/common/` | Shared by all platforms: version, build config, update signing, asset staging, publication |
+| `release/windows/` | `package.ps1` (NSIS, MSI, portable zip), `sign.ps1`, `signpath.ps1`, `verify.ps1`, installer templates |
+| `release/common/` | Shared by all platforms: version, build config, update signing, remote servers, asset staging, publication |
 
 ## Version and source
 
@@ -56,13 +55,18 @@ approval before the platform builds start, and the Arch repository run waits aga
 | --- | --- |
 | `WINC_UPDATE_PRIVATE_KEY` | Required: contents of a current Sparkle exported key file, base64 encoding a 32-byte Ed25519 seed |
 | `SIGN_AND_NOTARIZE_SCRIPT_URL`, `SIGN_AND_NOTARIZE_BASE_URL`, `SIGN_AND_NOTARIZE_API_TOKEN`, `SIGN_AND_NOTARIZE_HELPER_URL` | Optional external Apple signing provider; configure all four together |
+| `SIGN_AND_NOTARIZE_HTTP_PROXY`, `SIGN_AND_NOTARIZE_HTTPS_PROXY` | Optional proxy URLs for downloading and running the external Apple signing script for both the app and DMG. Set either or both to override `HTTP_PROXY` and `HTTPS_PROXY` respectively, including their lowercase equivalents. |
 | `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_ID`, `APPLE_PASSWORD` | Optional local Apple Developer ID provider; certificate is a base64-encoded P12 |
-| `WINDOWS_CERTIFICATE`, `WINDOWS_CERTIFICATE_PASSWORD` | Optional Windows Authenticode provider; certificate is a base64-encoded PFX |
+| `SIGNPATH_API_TOKEN` | Optional Windows Authenticode provider via [SignPath](https://signpath.io); pair with `release` environment Variables `SIGNPATH_ORGANIZATION_ID`, `SIGNPATH_PROJECT_SLUG`, and optional `SIGNPATH_SIGNING_POLICY` (defaults to `release-signing`) |
+| `WINDOWS_CERTIFICATE`, `WINDOWS_CERTIFICATE_PASSWORD` | Optional local Windows Authenticode provider; certificate is a base64-encoded PFX |
 
 The four external signing Secrets already configured for Winc retain their original names and
-meaning. A complete external provider takes priority over local Apple credentials. Partial provider
-configuration fails; with no Apple provider, packages are ad-hoc signed. Without a Windows
-certificate, installers are unsigned. Updater signatures remain mandatory on every platform.
+meaning. A complete external provider takes priority over local Apple credentials, and a complete
+SignPath configuration takes priority over a local Windows PFX certificate (signing `winc.exe` and
+`winc-pty.exe` via the `winc-binaries` artifact configuration before packaging, then signing the
+NSIS and MSI installers via `winc-installers`). Partial provider configuration fails; with no Apple
+provider, packages are ad-hoc signed. Without a Windows signing provider, installers are unsigned.
+Updater signatures remain mandatory on every platform.
 
 `WINC_UPDATE_PRIVATE_KEY` is a **Sparkle seed** that signs every update package and appcast. Store
 it in the `release` environment; it is never shared with other projects. With the pinned Sparkle
@@ -84,8 +88,17 @@ version (see below). Neither needs a repository Variable.
 | Linux x86_64 | `linux-x64.AppImage`, `linux-x64.deb`, `linux-x64.rpm` |
 | Linux ARM64 | `linux-arm64.AppImage`, `linux-arm64.deb`, `linux-arm64.rpm` |
 | Windows x86_64 | `windows-x64-setup.exe`, `windows-x64.msi`, `windows-x64-portable.zip` |
+| Windows ARM64 | `windows-arm64-setup.exe`, `windows-arm64.msi`, `windows-arm64-portable.zip` |
 
-All packages include the terminal helper. macOS containers use the same final app and retain the
+All packages include the terminal helper. They do not include the remote servers, the programs
+Winc uploads to an SSH host. The **Remote servers** jobs build them once for every host system, each
+build records their sizes and SHA-256 (`WINC_REMOTE_SERVERS`, from `release/common/servers.mjs`),
+and they become six release assets of their own, `winc-server-<version>-<system>`
+(`Linux-x86_64`, `Linux-aarch64`, `Darwin-arm64`, `Darwin-x86_64`, `Windows-x86_64`,
+`Windows-aarch64`). When a host lacks the current server, the app looks for it in its install
+location (or `WINC_SERVER_DIR`, for a distribution that packages the servers itself), then in its
+cache, and otherwise downloads that one from the update channel and checks it against the record.
+macOS containers use the same final app and retain the
 macOS 11 minimum. Linux programs are compiled in a manylinux_2_28 image (`release/linux/baseline.sh`),
 so they need glibc 2.28 or newer whatever the runner has; `verify-baseline.sh` fails the build when
 a program needs a newer one, and the deb declares the same version. Each architecture is compiled
@@ -94,12 +107,15 @@ rpmbuild derives the glibc requirement, and the window system libraries loaded a
 required by soname, so it installs on Fedora 40 or newer, RHEL 8 or newer and openSUSE Tumbleweed;
 it is installed into AlmaLinux 8, which has glibc 2.28, as part of the build. Debian and RPM
 prerelease versions use `~` so the final release sorts after its betas.
-Stable `X.Y.Z` releases also include `winc-<version>-1-x86_64.pkg.tar.zst` built from the same
-x86_64 Linux binaries. The Arch package uses pacman for updates.
+Stable `X.Y.Z` releases also include `winc-<version>-1-x86_64.pkg.tar.zst` and
+`winc-<version>-1-aarch64.pkg.tar.zst`, each built from the Linux binaries of its architecture.
+Arch Linux ARM has no official container image, so the aarch64 package is built and verified in
+one imported from its root filesystem, whose signature is checked against the fingerprint of its
+build system key. The Arch packages use pacman for updates.
 
-Each release also has five signed appcasts for the in-app updater: `appcast-macos-arm64.xml`,
-`appcast-macos-x86_64.xml`, `appcast-linux.xml` (x86_64), `appcast-linux-arm64.xml`, and
-`appcast-windows.xml`. They list the dmg, the
+Each release also has six signed appcasts for the in-app updater: `appcast-macos-arm64.xml`,
+`appcast-macos-x86_64.xml`, `appcast-linux.xml` (x86_64), `appcast-linux-arm64.xml`,
+`appcast-windows.xml` (x86_64), and `appcast-windows-arm64.xml`. They list the dmg, the
 AppImage, and the NSIS and MSI installers, each with its EdDSA signature; the deb, the rpm and the
 portable zip are downloads only. Installs that cannot update themselves (deb, rpm, the Arch
 package, the portable zip) still read their platform's appcast and only notify: the update button
@@ -109,12 +125,9 @@ opens the downloads page, or suggests `pacman -Syu` for the Arch package. `SHA25
 
 Both read the published GitHub Release; neither is built here.
 
-- **winget** (`DEEIX-AI.Winc`): `release-winget.yml` runs `release/windows/winget.sh` when a stable
-  release is published. It hands the `-setup.exe` and `.msi` URLs to a pinned Komac, which opens the
-  pull request in microsoft/winget-pkgs. It needs the `WINGET_TOKEN` Secret: a classic token with
-  the `public_repo` scope. That scope can write to every public repository the account can, so use
-  an account that has nothing but a fork of winget-pkgs. Without the Secret the job does nothing.
-  The installers update themselves, so winget only sees the newer version.
+- **winget** (`DEEIX-AI.Winc`): the manifest lives in microsoft/winget-pkgs; this repository does
+  not submit new versions to it. The installers update themselves, so winget only sees the newer
+  version.
 - **Scoop** (`winc`, in the Extras bucket): the manifest lives in ScoopInstaller/Extras and its bot
   follows new releases. It depends on these names staying as they are: the tag `v<version>`, the
   asset `Winc-<version>-windows-x64-portable.zip`, `SHA256SUMS`, and `winc.exe`, `bin\winc.cmd` and
@@ -134,8 +147,10 @@ contract between the two:
 
 The app reads `<channel URL>/appcast-<platform>.xml`, and each appcast's download URLs are
 `<channel URL>/<file name>`. To ship a version, deploy its appcasts and the files they list to that
-URL. Appcasts are signed, so winc.si must serve them unchanged. The channel URL is defined once,
-in `channelBase` in `release/common/config.mjs`.
+URL, together with its six `winc-server-<version>-<system>` files. Keep the servers of every
+released version there: an installed version downloads its own servers whenever it meets a new
+kind of host, and cannot connect to one without them. Appcasts are signed, so winc.si must serve
+them unchanged. The channel URL is defined once, in `channelBase` in `release/common/config.mjs`.
 
 The in-app release notes are not part of a channel. The app reads
 `https://winc.si/releases/notes/<language>.md` (`en.md`, `zh-cn.md`) when the user opens them;
@@ -169,12 +184,12 @@ the first deployment.
 For local signing, set the same fingerprint and run `bash release/linux/arch/prepare-repo.sh --tag
 v1.2.3 --out target/winc-arch-v1.2.3` on an Arch machine with the signing key and an authenticated `gh`.
 
-On x86_64 Arch Linux or an Arch-based distribution (CachyOS, EndeavourOS, Omarchy and others that
-set `ID_LIKE=arch` or ship `/etc/arch-release`), download and run the installer to configure the
-signed repository and install Winc. The installer places the repository ahead of the others in
-`/etc/pacman.conf`, because pacman takes a package from the first repository that has it and Arch's
-`extra` repository also ships winc; running it again moves an existing entry there. It then runs a
-full system upgrade and prompts for confirmation.
+On x86_64 Arch Linux, aarch64 Arch Linux ARM or an Arch-based distribution (CachyOS, EndeavourOS,
+Omarchy and others that set `ID_LIKE=arch` or ship `/etc/arch-release`), download and run the
+installer to configure the signed repository and install Winc. The installer places the repository
+ahead of the others in `/etc/pacman.conf`, because pacman takes a package from the first repository
+that has it and Arch's `extra` repository also ships winc; running it again moves an existing entry
+there. It then runs a full system upgrade and prompts for confirmation.
 
 ```bash
 curl --proto '=https' --tlsv1.2 -fL -o install-arch.sh \
@@ -190,10 +205,10 @@ Once the repository is configured, install with `sudo pacman -Syu winc` and upda
 Before uploading, macOS checks both container contents, architectures, minimum system versions,
 signatures and notarization where configured. Linux checks the newest glibc symbol the programs
 need, the AppImage for bundled Wayland libraries, inspects the deb, installs the rpm in clean
-containers, and installs the stable Arch package in a clean container. Windows checks
+containers, and installs the stable Arch packages in clean containers. Windows checks
 signatures and exercises NSIS/MSI installation and the update launcher using paths containing spaces.
 
-The single publication job requires all five verified target artifacts. It refuses missing,
+The single publication job requires all six verified target artifacts. It refuses missing,
 duplicate or unexpected assets, multiple drafts for the tag, and replacing an already published
 Release. Retrying a draft replaces the same expected asset names. Publishing remains a manual
 action after reviewing the draft, release notes and checksums.

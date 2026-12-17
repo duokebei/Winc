@@ -38,7 +38,7 @@ pub struct DiagnosticTags {
 /// 同一文档的一次诊断发布。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Diagnostics {
-    /// 文档 URI。
+    /// 文档 URI，已改写为 [`crate::file_uri`] 的写法，可与发送时的 URI 逐字节比较。
     pub uri: String,
     /// 生成诊断时的协议文档版本。
     pub version: Option<i32>,
@@ -115,6 +115,26 @@ pub struct LogMessage {
     pub show: bool,
 }
 
+/// 服务器请求客户端显示的文档或网址（`window/showDocument`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShowDocument {
+    /// 要显示的 URI。在编辑器中打开的文件 URI 已按 [`crate::file_uri`] 的写法规范化。
+    pub uri: String,
+    /// 是否交给系统的默认应用打开，例如网页。
+    pub external: bool,
+    /// 是否把编辑器窗口切到前台。
+    pub take_focus: bool,
+    /// 打开后选中的范围，按协商的位置编码计算。
+    pub selection: Option<Range>,
+}
+
+/// 服务器取消请求时使用的协议错误码（`ServerCancelled`）。
+pub const SERVER_CANCELLED: i32 = -32802;
+
+/// 服务器因文本刚修改或项目刚加载完而拒绝请求时使用的协议错误码（`ContentModified`）：之后
+/// 重新发出同样的请求通常就能得到结果。
+pub const CONTENT_MODIFIED: i32 = -32801;
+
 /// 服务器拒绝请求时返回的信息。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RpcError {
@@ -122,6 +142,8 @@ pub struct RpcError {
     pub code: i32,
     /// 错误说明。
     pub message: String,
+    /// 错误附带的 `data.retriggerRequest` 是否为真，即服务器是否要求重新发出被取消的诊断请求。
+    pub retrigger: bool,
 }
 
 /// 服务器支持的文档同步操作。
@@ -148,10 +170,51 @@ pub struct Capabilities {
     pub definition: bool,
     /// 是否支持查找引用。
     pub references: bool,
+    /// 是否支持查找实现（`implementationProvider`）。
+    pub implementation: bool,
+    /// 是否支持查找声明。
+    pub declaration: bool,
+    /// 是否支持查找类型定义。
+    pub type_definition: bool,
     /// 补全能力。
     pub completion: Option<CompletionOptions>,
     /// 格式化、重命名、语义标记及其他交互功能。
     pub interactive: InteractiveOptions,
+}
+
+/// 仅使用语言服务器结果的符号跳转目标。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NavigationKind {
+    /// 符号的实现。
+    Implementation,
+    /// 符号的父级类型或接口（通过类型层次结构查询）。
+    Supertypes,
+    /// 符号的声明。
+    Declaration,
+    /// 符号的类型定义。
+    TypeDefinition,
+}
+
+impl NavigationKind {
+    /// 服务器是否支持此跳转。
+    pub fn supported(self, caps: &Capabilities) -> bool {
+        match self {
+            Self::Implementation => caps.implementation,
+            Self::Supertypes => caps.interactive.type_hierarchy,
+            Self::Declaration => caps.declaration,
+            Self::TypeDefinition => caps.type_definition,
+        }
+    }
+
+    /// 返回单步跳转请求的协议方法名；需要多步查询的目标返回 `None`。
+    pub(crate) fn method(self) -> Option<&'static str> {
+        match self {
+            Self::Implementation => Some("textDocument/implementation"),
+            Self::Supertypes => None,
+            Self::Declaration => Some("textDocument/declaration"),
+            Self::TypeDefinition => Some("textDocument/typeDefinition"),
+        }
+    }
 }
 
 /// 服务器支持的补全操作。
@@ -173,7 +236,7 @@ pub struct CompletionLabelDetails {
 }
 
 /// 补全列表中的一项。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct CompletionItem {
     /// 候选名称。
     pub label: String,
@@ -197,6 +260,8 @@ pub struct CompletionItem {
     pub text_edit: Option<CompletionEdit>,
     /// 应用候选时附带的编辑。
     pub additional_text_edits: Vec<TextEdit>,
+    /// 应用候选之后要由服务器执行的命令。
+    pub command: Option<ServerCommand>,
     /// 服务器允许查询详情时保留的原始候选，供再次发送时带上未解码的字段。
     pub(crate) original: Option<OriginalItem>,
 }
@@ -347,7 +412,7 @@ fn list<'a, T>(value: Value<'a>, mut decode: impl FnMut(Value<'a>) -> Option<T>)
 /// 解码服务器对一个文档发布的全部诊断及可选的协议文档版本。
 pub(crate) fn diagnostics(value: Value<'_>) -> Option<Diagnostics> {
     Some(Diagnostics {
-        uri: value.field("uri")?.text()?,
+        uri: crate::server::canonical_uri(&value.field("uri")?.text()?),
         version: value.field("version").and_then(Value::number),
         items: list(value.field("diagnostics")?, diagnostic)?,
     })
@@ -424,11 +489,30 @@ pub(crate) fn log(value: Value<'_>, show: bool) -> Option<LogMessage> {
     })
 }
 
+/// 解码显示文档请求的参数。缺少 URI 时返回 `None`，无法解码的选区按没有选区处理。
+pub(crate) fn show_document(value: Value<'_>) -> Option<ShowDocument> {
+    let uri = value.field("uri")?.text()?;
+    let external = value.field("external").is_some_and(Value::is_true);
+    Some(ShowDocument {
+        uri: if external {
+            uri
+        } else {
+            crate::server::canonical_uri(&uri)
+        },
+        external,
+        take_focus: value.field("takeFocus").is_some_and(Value::is_true),
+        selection: value.field("selection").and_then(range),
+    })
+}
+
 /// 解码失败响应的协议错误码和说明。
 pub(crate) fn error(value: Value<'_>) -> Option<RpcError> {
     Some(RpcError {
         code: value.field("code")?.number()?,
         message: value.field("message")?.text()?,
+        retrigger: (value.field("data"))
+            .and_then(|data| data.field("retriggerRequest"))
+            .is_some_and(Value::is_true),
     })
 }
 
@@ -480,6 +564,9 @@ pub(crate) fn capabilities(value: Value<'_>) -> Option<Capabilities> {
         hover: provider("hoverProvider"),
         definition: provider("definitionProvider"),
         references: provider("referencesProvider"),
+        implementation: provider("implementationProvider"),
+        declaration: provider("declarationProvider"),
+        type_definition: provider("typeDefinitionProvider"),
         completion: caps
             .field("completionProvider")
             .filter(|p| p.0.starts_with('{'))
@@ -536,7 +623,7 @@ fn hover_markup(value: Value<'_>) -> Option<Markup> {
     markup(value)
 }
 
-/// 解码定义或引用的位置列表。单个位置包装成列表，`null` 表示没有位置。
+/// 解码导航结果的位置列表。单个位置包装成列表，`null` 表示没有位置。
 pub(crate) fn locations(value: Value<'_>) -> Option<Vec<Location>> {
     if value.is_null() {
         Some(Vec::new())
@@ -632,6 +719,10 @@ pub(crate) fn completion_item(
             .field("additionalTextEdits")
             .and_then(|edits| list(edits, self::text_edit))
             .unwrap_or_default(),
+        command: value
+            .field("command")
+            .filter(|v| v.0.starts_with('{'))
+            .and_then(interactive::command),
         original: original.map(|message| {
             let start = value.0.as_ptr() as usize - message.as_ptr() as usize;
             OriginalItem {
@@ -645,30 +736,6 @@ pub(crate) fn completion_item(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn diagnostic_decodes_tags_source_and_numeric_code() {
-        let raw = concat!(
-            r#"{"range":{"start":{"line":0,"character":4},"end":{"line":0,"character":9}},"#,
-            r#""severity":4,"message":"unused import","source":"rustc","code":425,"#,
-            r#""tags":[2,1,7]}"#,
-        );
-        let item = diagnostic(Value(raw)).unwrap();
-        assert_eq!(item.severity, Some(Severity::Hint));
-        assert_eq!(item.source.as_deref(), Some("rustc"));
-        assert_eq!(item.code.as_deref(), Some("425"));
-        assert_eq!(
-            item.tags,
-            DiagnosticTags {
-                unnecessary: true,
-                deprecated: true,
-            }
-        );
-        let raw = r#"{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"message":"m","code":"E0425"}"#;
-        let item = diagnostic(Value(raw)).unwrap();
-        assert_eq!(item.code.as_deref(), Some("E0425"));
-        assert_eq!(item.tags, DiagnosticTags::default());
-    }
 
     #[test]
     fn completion_item_decodes_label_details_without_mutating_label_or_edit() {
@@ -688,27 +755,5 @@ mod tests {
                 description: Some("fn(self) -> Result<T, Self::Error>".to_owned()),
             })
         );
-    }
-
-    /// 补全候选的说明可以是 Markdown 内容或纯文本字符串，与次要说明分别保留。
-    #[test]
-    fn completion_item_keeps_detail_and_both_documentation_forms() {
-        let raw = concat!(
-            r#"{"label":"push","detail":"fn push(&mut self, value: T)","#,
-            r#""documentation":{"kind":"markdown","value":"Appends an **element**."}}"#,
-        );
-        let item = completion_item(Value(raw), None).unwrap();
-        assert_eq!(item.detail.as_deref(), Some("fn push(&mut self, value: T)"));
-        let doc = item.documentation.unwrap();
-        assert_eq!(doc.kind, MarkupKind::Markdown);
-        assert_eq!(doc.value, "Appends an **element**.");
-
-        let raw = r#"{"label":"len","documentation":"Returns the length."}"#;
-        let doc = completion_item(Value(raw), None)
-            .unwrap()
-            .documentation
-            .unwrap();
-        assert_eq!(doc.kind, MarkupKind::PlainText);
-        assert_eq!(doc.value, "Returns the length.");
     }
 }

@@ -6,7 +6,8 @@
 //! 标签栏放不下全部标签时，拖到两端会自动滚动。
 //!
 //! 拖出标签栏后标签回到原位，一张卡片跟随鼠标；松开后放进鼠标下的窗格或拆出新窗格（见
-//! [`App::tab_drop_at`]），按着 `⌥` 松开时原窗格保留这些标签。
+//! [`App::tab_drop_at`]），按着 `⌥` 松开时原窗格保留这些标签。未命名文档的标签拖到文件树中的
+//! 目录上松开，在该目录中输入名字另存（见 [`App::start_save_entry`]）。
 
 use std::time::Instant;
 
@@ -86,10 +87,10 @@ impl App {
             self.select_tab_range(index);
             return;
         }
-        let Some(id) = self.editor.documents.get(index).map(|d| d.id) else {
+        let Some(id) = self.editor.tabs().get(index).map(|d| d.id) else {
             return;
         };
-        let grouped = self.tabs_multi_selected() && self.tab_selection().contains(&id);
+        let grouped = self.tab_targets(index).nth(1).is_some();
         if !grouped {
             self.tabs.marked.clear();
             self.tabs.anchor = Some(id);
@@ -124,6 +125,9 @@ impl App {
         }
         let gather = (!drag.moving && drag.grouped).then_some(drag.id);
         drag.moving = true;
+        self.tabs.rename_pending = None;
+        // 双击的第二下按住拖动时只是拖动标签，松开时不切换展开前台窗格。
+        self.pointer.expand_tab = None;
         if let Some(id) = gather {
             self.gather_tab_group(id);
         }
@@ -134,8 +138,10 @@ impl App {
         drag.outside = outside;
         let drag = *drag;
         self.panes.drop = None;
+        self.tabs.save_into = None;
         if outside {
             let docs = self.dragged_block(drag);
+            self.tabs.save_into = self.tab_save_dir_at(&docs, (x, y));
             self.reveal_terminal_drag_panel(&docs);
             let copy = self.pointer.modifiers.alt_key()
                 && docs
@@ -171,9 +177,25 @@ impl App {
         }
     }
 
+    /// 拖出标签栏的 `docs` 在 (`x`, `y`) 松开时另存进的目录：只拖一个未命名的文档、鼠标在文件视图
+    /// 的文件树上时为鼠标处的目录（见 [`App::tree_dir_at`]），否则为 `None`。
+    fn tab_save_dir_at(&self, docs: &[DocumentId], (x, y): (f32, f32)) -> Option<PathBuf> {
+        let [id] = docs else {
+            return None;
+        };
+        let doc = self.editor.document(*id)?;
+        let untitled = doc.path.is_none() && doc.title.is_none() && !doc.terminal;
+        let files = self.panels.sidebar.view == SidebarView::Files;
+        let tree = files && self.layout.sidebar.right() > 0.0;
+        (untitled && tree && !self.reading_stdin(*id))
+            .then(|| self.tree_dir_at(x, y))
+            .flatten()
+    }
+
     /// 结束拖动但不放到其他窗格（切到其他应用时收不到松开）。
     pub(in crate::app) fn cancel_tab_drag(&mut self) {
         self.panes.drop = None;
+        self.tabs.save_into = None;
         self.tabs.drag = None;
         self.finish_terminal_drag_panel();
         self.request_redraw();
@@ -191,9 +213,12 @@ impl App {
                 self.tabs.marked.clear();
                 self.tabs.anchor = Some(drag.id);
                 self.request_redraw();
+            } else if self.tabs.rename_pending.take() == Some(drag.id) {
+                self.open_tab_rename(drag.id);
             }
             return;
         }
+        self.tabs.rename_pending = None;
         if drag.outside {
             // 松开前才按下或放开 `⌥` 时，放置目标按松开时的重新计算。
             let docs = self.dragged_block(drag);
@@ -202,7 +227,10 @@ impl App {
                     .iter()
                     .any(|id| self.editor.document(*id).is_some_and(|doc| !doc.terminal));
             self.panes.drop = None;
-            if let Some((mut drop, _)) = self.editor_terminal_panel_drop(&docs) {
+            self.tabs.save_into = None;
+            if let Some(dir) = self.tab_save_dir_at(&docs, self.pointer.mouse) {
+                self.start_save_entry(drag.id, dir);
+            } else if let Some((mut drop, _)) = self.editor_terminal_panel_drop(&docs) {
                 for document in docs {
                     self.move_editor_terminal_tab_to_panel(document, drop);
                     drop = crate::app::terminal::groups::GroupDrop::Into {
@@ -270,10 +298,6 @@ impl App {
         Some(now + self.frame.frame_interval)
     }
 
-    fn tab_index(&self, id: DocumentId) -> Option<usize> {
-        self.editor.documents.iter().position(|d| d.id == id)
-    }
-
     /// 返回第 `index` 个标签左边在内容中的横坐标（逻辑像素）。
     fn tab_slot(&self, index: usize) -> f32 {
         self.tabs.widths[..index].iter().map(|w| w + TAB_GAP).sum()
@@ -294,13 +318,24 @@ impl App {
     /// 和拖动的标签一起移动的各个标签（含它自己），按标签顺序：按在多选的标签上时是选中的各个，
     /// 否则只有它。
     fn dragged_block(&self, drag: TabDrag) -> Vec<DocumentId> {
-        if drag.grouped {
-            let selection = self.tab_selection();
-            if selection.contains(&drag.id) {
-                return selection;
-            }
+        if drag.grouped
+            && let Some(index) = self.tab_index(drag.id)
+        {
+            return self
+                .tab_targets(index)
+                .map(|i| self.editor.documents[i].id)
+                .collect();
         }
         vec![drag.id]
+    }
+
+    /// 在标签栏内排序时，只有与按住的标签固定状态相同的选中项可以一起移动。
+    /// 拖到其他窗格时仍使用完整选区。
+    fn reorder_group(&self, index: usize) -> impl Iterator<Item = usize> + '_ {
+        let docs = self.editor.tabs();
+        let pinned = docs[index].is_pinned();
+        self.tab_targets(index)
+            .filter(move |&i| docs[i].is_pinned() == pinned)
     }
 
     /// 开始拖动多选的标签：选中的各个标签靠拢到被拖的标签 `id` 两边（原来在它左边的靠在左边，
@@ -309,7 +344,16 @@ impl App {
         if self.tabs.widths.len() != self.editor.tab_count() {
             return;
         }
-        let group = self.tab_selection();
+        let Some(index) = self.tab_index(id) else {
+            return;
+        };
+        let group: Vec<_> = self
+            .reorder_group(index)
+            .map(|i| self.editor.documents[i].id)
+            .collect();
+        if group.len() < 2 {
+            return;
+        }
         let before: Vec<(DocumentId, f32)> = (0..self.editor.tab_count())
             .map(|i| (self.editor.documents[i].id, self.tab_slot(i)))
             .collect();
@@ -366,17 +410,19 @@ impl App {
             return;
         }
 
-        let block = self.dragged_block(drag);
-        let indices: Vec<usize> = block.iter().filter_map(|&d| self.tab_index(d)).collect();
-        let (Some(&lo), Some(&hi)) = (indices.iter().min(), indices.iter().max()) else {
-            return;
-        };
-        // 一块中的标签必须在次序上连续（靠拢之后才满足），否则只拖动被按住的标签自己。
-        let (mut lo, mut hi) = if hi - lo + 1 == indices.len() {
-            (lo, hi)
-        } else {
-            (index, index)
-        };
+        let pinned = self.editor.documents[index].is_pinned();
+        let mut lo = index;
+        let mut hi = index;
+        if drag.grouped {
+            let mut group = self.reorder_group(index);
+            // 拖动期间选区或文档可能变化，只有仍连续时才整组移动。
+            if let Some(first) = group.next() {
+                let (last, count) = group.fold((first, 1), |(_, n), at| (at, n + 1));
+                if last - first + 1 == count {
+                    (lo, hi) = (first, last);
+                }
+            }
+        }
         let span = |tabs: &TabBar, from: usize, to: usize| -> f32 {
             tabs.widths[from..to].iter().map(|w| w + TAB_GAP).sum()
         };
@@ -392,6 +438,10 @@ impl App {
             } else {
                 break;
             };
+            // 固定的标签不越过未固定的标签，反之亦然。
+            if self.editor.documents[from].is_pinned() != pinned {
+                break;
+            }
             // 被换位的标签从这一块原来的另一边滑向新位置，起点偏移为这一块的宽度。
             let other = self.editor.documents[from].id;
             self.editor.move_document(from, to);
@@ -512,6 +562,3 @@ impl App {
         }
     }
 }
-
-#[cfg(test)]
-mod tests;

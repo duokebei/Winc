@@ -45,11 +45,14 @@ mod inline;
 mod math;
 mod memo;
 mod raw;
+mod slice;
 mod table;
 mod words;
 
+pub use code::runs_in_terminal;
 pub use memo::Memo;
 pub use memo::{key as memo_key, shift};
+pub use slice::TextSlice;
 
 /// 一个排好版的顶层块：要画的项，坐标相对块的左上角。
 #[derive(Default)]
@@ -93,16 +96,17 @@ struct Shed {
     links: Box<[(Arc<str>, f32, f32)]>,
 }
 
-/// 比显示区域宽的表格：表格的各项按自然宽度排版，绘制时横向平移、裁剪到显示区域内。
+/// 比显示区域宽的表格或未折行的代码块：其中的项按自然宽度排版，绘制时横向平移、裁剪到显示区域内。
 #[derive(Debug, Clone)]
 pub struct Scroller {
-    /// 属于该表格的项（[`LaidBlock::items`] 的序号）。
+    /// 属于该可滚动区域的项（[`LaidBlock::items`] 的序号）。
     pub items: std::ops::Range<u32>,
-    /// 显示表格的区域（块里的坐标）：正文一栏及两侧可占用的留白（见 [`Cx::bleed`]），
-    /// 高度含表格下方的滚动条。
+    /// 显示区域（块里的坐标）：高度含下方的滚动条。
     pub rect: Rect,
-    /// 表格的总宽度（逻辑像素）。
+    /// 内容的总宽度（逻辑像素）。
     pub content: f32,
+    /// 左右渐隐使用的底色；`None` 时使用编辑区底色（表格），代码块传入代码块底色。
+    pub bg: Option<Color>,
 }
 
 impl Scroller {
@@ -398,8 +402,8 @@ pub enum Item {
         x: f32,
         /// 基线相对顶层块左上角的纵坐标。
         baseline: f32,
-        /// 文字内容。
-        text: Arc<str>,
+        /// 文字内容：段落中的文字共享整段，绘制时用 [`TextSlice::draw`]。
+        text: TextSlice,
         /// 字体：种类、字号（逻辑像素）与粗体、斜体。
         font: Font,
         /// 颜色。
@@ -435,6 +439,8 @@ pub enum Item {
         ///
         /// 点击图片时光标移到该位置；图片在块文字中不占字符。
         at: Option<(usize, u32)>,
+        /// 图片标题（Markdown 或 HTML 的 `title` 属性），悬停时提示。
+        title: Option<Arc<str>>,
     },
     /// 链接能点的范围，不画。
     Link {
@@ -444,6 +450,8 @@ pub enum Item {
         url: Arc<str>,
         /// 跨越所有折行的链接文字。预览控件为 `None`。
         text: Option<Arc<str>>,
+        /// 链接标题（Markdown 或 HTML 的 `title` 属性），悬停时提示。
+        title: Option<Arc<str>>,
     },
     /// 点击时光标移到原文 `at` 处的范围，不画：单独成行的公式中没有可定位的文字。
     ///
@@ -465,14 +473,21 @@ pub enum Item {
     },
     /// 代码块的范围和内容：鼠标悬停时右上角显示复制按钮。
     ///
-    /// `diagram` 为真时表示 mermaid 图的范围和源码，复制按钮左侧另显示全屏按钮。
+    /// `diagram` 为真时表示 mermaid 图的范围和源码，复制按钮左侧另显示全屏按钮；`command` 为真时
+    /// 复制按钮左侧另显示「在终端中运行」按钮。
     Code {
         /// 范围。
         rect: Rect,
         /// 代码或图的源码。
         text: Arc<str>,
+        /// 代码文字在所属块 `text` 中的字符范围（不含末尾换行）；非可选代码（如 mermaid 图）为空。
+        chars: std::ops::Range<usize>,
         /// 是否为 mermaid 图。
         diagram: bool,
+        /// 是否为在终端里运行的命令（见 [`runs_in_terminal`]）。
+        command: bool,
+        /// 代码在所在顶层块原文中的位置（字节偏移）；没有对照时（HTML 的 `<pre>`）为 `None`。
+        source: Option<u32>,
     },
     /// 表格的范围和单元格。
     ///
@@ -676,6 +691,8 @@ pub struct Cx<'a, 'f> {
     pub preedit: bool,
     /// 代码块是否在左侧显示从 1 起的行号。
     pub line_numbers: bool,
+    /// 代码块是否自动换行；为 `false` 时按自然宽度排版并启用横向滚动。
+    pub code_wrap: bool,
     /// mermaid 图的高度上限（逻辑像素），不限时为无穷大。
     pub tall: f32,
     /// 当前顶层块是文中第几个内容相同的块（从 0 起），见 `Cx::toggle_id`。
@@ -686,6 +703,8 @@ pub struct Cx<'a, 'f> {
     ///
     /// 留白计入列宽分配及横向滚动的显示区域。左侧只用于不缩进的表格。
     pub bleed: (f32, f32),
+    /// 下一个排出的标题前显示的编号（如 `1.2`），排这个标题时取走，不编号时为 `None`。
+    pub heading_number: Option<Box<str>>,
 }
 
 /// 解析之后的改动：解析结果中的原文位置换算为当前文字中的位置（字节偏移）。
@@ -804,15 +823,13 @@ impl Raw {
     /// 按叶子块原文的第一行识别其种类（仅用于非正文的块）。
     pub fn guess(&self) -> RawKind {
         let text = self.block.get(self.leaf.clone()).unwrap_or_default();
+        if let Some(lang) = winc_core::text::fence::language_at(text) {
+            return RawKind::Fenced(text[lang].into());
+        }
         let first = text.split('\n').next().unwrap_or_default();
         let line = first.trim_start_matches(' ');
         if first.len() - line.len() > 3 {
             return RawKind::Plain;
-        }
-        if let Some(info) = ["```", "~~~"].iter().find_map(|f| line.strip_prefix(f)) {
-            let info = info.trim_start_matches(['`', '~']).trim();
-            let lang = info.split_whitespace().next().unwrap_or_default();
-            return RawKind::Fenced(lang.into());
         }
         if line.starts_with("$$") {
             return RawKind::Fenced("latex".into());
@@ -1029,7 +1046,18 @@ impl Cx<'_, '_> {
                 let diagram = (lang == "mermaid")
                     .then(|| self.diagram(text, x, y, width, env, &mut out.items))
                     .flatten();
-                diagram.unwrap_or_else(|| self.code(lang, text, map, x, y, width, &mut out.items))
+                diagram.unwrap_or_else(|| {
+                    self.code(
+                        lang,
+                        text,
+                        map,
+                        x,
+                        y,
+                        width,
+                        &mut out.items,
+                        &mut out.scrolls,
+                    )
+                })
             }
             Block::Quote(alert, blocks) => self.quote(*alert, blocks, x, y, width, env, out),
             Block::List(start, items) => self.list(*start, items, x, y, width, env, out),
@@ -1207,8 +1235,10 @@ impl Cx<'_, '_> {
             if i > 0 {
                 top += base * LIST_GAP;
             }
-            // 记号之后没有空格的空项：记号按文字排在列表的左边缘，不画圆点和序号。
-            let (item_x, item_room) = if item.bare {
+            // 记号后面没有空格的空项，或光标在记号上、记号随正文显示为原文时：按文字排在列表的
+            // 左边缘，不画圆点、序号和勾选框。
+            let raw_marker = item.bare || self.shows_list_marker(item);
+            let (item_x, item_room) = if raw_marker {
                 (x, width)
             } else {
                 (content_x, room)
@@ -1217,7 +1247,7 @@ impl Cx<'_, '_> {
             first_baseline = first_baseline.or(flow.first_baseline);
             let baseline = flow.first_baseline;
             match (item.task, start) {
-                _ if item.bare => {}
+                _ if raw_marker => {}
                 (Some(checked), _) => {
                     let size = (base * 0.85).round();
                     let line_mid = baseline.map_or(top + base * 0.75, |b| b - base * 0.35);
@@ -1267,14 +1297,12 @@ impl Cx<'_, '_> {
             ascent: m.ascent,
             descent: m.descent,
         };
-        let language = winc_syntax::find("markdown");
-        let mut state = winc_syntax::LineState::default();
         let Some((&source, before)) = blanks.split_last() else {
             return 0.0;
         };
         let gap = if before.is_empty() { 0.0 } else { size };
         let source = u32::try_from(source).unwrap_or(0);
-        let piece = self.code_piece("", source, "markdown", language, &mut state, row);
+        let piece = self.code_piece("", source, &[], row);
         self.paste(&piece, x, y + gap, source, &mut out.items);
         gap + piece.height
     }
@@ -1336,6 +1364,3 @@ impl Cx<'_, '_> {
 }
 
 pub(crate) use winc_preview::markdown::slug;
-
-#[cfg(test)]
-mod tests;

@@ -51,7 +51,8 @@ impl Document {
         }
         // 先把高亮状态推进到文件末尾，才能知道哪些行在多行字符串里。
         let last = self.text.line_count().saturating_sub(1);
-        self.highlight_state(last, usize::MAX);
+        self.highlighter
+            .prepare_exact_range(&self.text, 0..last + 1);
         let language = self.highlighter.language();
         let (text, highlighter) = (&self.text, &mut self.highlighter);
         let mut quoted = |line| crate::document::starts_quoted(highlighter, text, line);
@@ -94,8 +95,8 @@ impl Document {
         scopes::block_starts(text, language, lines, tab_width, &mut quoted)
     }
 
-    /// 执行折叠命令 `command`，返回折叠状态是否有变化。
-    pub fn run_fold(&mut self, command: FoldCommand, tab_width: usize) -> bool {
+    /// 按第 `line` 行的位置执行折叠命令，返回折叠状态是否有变化。
+    pub fn run_fold_at(&mut self, command: FoldCommand, tab_width: usize, line: usize) -> bool {
         if !self.can_fold() {
             return false;
         }
@@ -106,7 +107,6 @@ impl Document {
         }
 
         let ranges = self.fold_ranges(tab_width);
-        let line = self.text.line_of(self.selection.head);
         let (fold, unfold) = command.plan(&ranges, line, |start| self.folds.has(start));
 
         // `unfold` 与 `ranges` 一样按开头行排序。
@@ -255,7 +255,8 @@ impl Document {
     /// 否则日志每追加一行、标准输入每读到一段，下一帧都要把整个文件重新断行。
     pub(crate) fn appended(&mut self, first: usize) {
         let last = self.text.line_count() - 1;
-        (self.folds).edit_wrap(&self.text, (first, first, last), &self.whole);
+        let inlays = Some(&self.inlays);
+        (self.folds).edit_wrap(&self.text, (first, first, last), (&self.whole, inlays));
         self.refresh_folds();
     }
 

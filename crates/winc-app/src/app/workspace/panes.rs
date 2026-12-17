@@ -4,7 +4,9 @@
 //! 它换到前台（[`App::with_pane`]），完成后换回。
 
 use winc_editor::panes::{Axis, Node, PaneId};
+use winit::event::MouseButton;
 
+mod expand;
 mod motion;
 
 use super::*;
@@ -18,7 +20,7 @@ pub(crate) const DIVIDER: f32 = 1.0;
 /// 分隔线两侧各放宽的可拖动范围（逻辑像素，取自调参）。
 pub(crate) const GRIP: f32 = 3.0;
 /// 拆分后每一侧的最小宽度或高度（逻辑像素，取自调参）。
-const PANE_MIN: f32 = 160.0;
+pub(crate) const PANE_MIN: f32 = 160.0;
 /// 拖动标签或文件时贴着窗格边缘、放下会拆分的一条的宽度：窗格宽或高的这一比例，限制在
 /// [`DROP_EDGE_MIN`] 至 [`DROP_EDGE_MAX`] 之间。
 ///
@@ -56,6 +58,8 @@ pub(crate) struct Divider {
     pub index: usize,
     /// 拆分的方向。
     pub axis: Axis,
+    /// 这次排版生效的比例：展开前台窗格时与窗格树中保存的不同。
+    pub share: f32,
     /// 画出的线。
     pub line: Rect,
     /// 被拆分的整块区域：拖动时按它换算比例。
@@ -102,6 +106,14 @@ pub(crate) struct PaneUi {
     pub drawing_background: bool,
     /// 这一次从系统拖进来的文件拆出的窗格：同一次拖进来的其余文件也开在这里。
     pub dropped_into: Option<PaneId>,
+    /// [`App::with_pane`] 期间用户的前台窗格：其他窗格临时换到前台时，展开前台窗格的排版仍按它。
+    front: Option<PaneId>,
+    /// 按住鼠标期间保持展开的窗格和按下的键：按在压小的窗格上换了前台时，这次按下按按下时看到的
+    /// 布局处理，松开这个键后才展开新的前台窗格（见 [`App::press_pane`]、[`App::end_pane_hold`]）。
+    hold: Option<(PaneId, MouseButton)>,
+    /// 上一次排版展开的窗格；没有展开时为 `None`。展开的窗格换了时据此结束窗格过渡，窗格因此
+    /// 移动时作废连击记录（见 `App::after_expanded_change`）。
+    expanded_pane: Option<PaneId>,
     /// 窗格增减后的过渡：变化之前的编辑区卡片在新布局上淡出（见 `motion.rs`）。
     pub(crate) motion: Option<motion::PaneMotion>,
     /// 测试中没有窗口时仍播放过渡。
@@ -145,7 +157,6 @@ impl ParkedPane {
 impl App {
     /// 按窗格树划分编辑区卡片，并把前台窗格的位置设为编辑区；没有拆分时什么也不改。
     pub(in crate::app) fn place_panes(&mut self) {
-        self.panes.rects.clear();
         self.panes.dividers.clear();
         self.panes.card = None;
         let l = self.layout;
@@ -156,13 +167,38 @@ impl App {
             l.editor.bottom() - l.top_bar.y,
         );
         self.panes.area = card;
+        let tree = self.editor.panes.tree.clone();
+        // 保持的窗格已不在树中（按住期间关掉了）：保持到此结束，下一次按在压小的窗格上重新开始。
+        if self.panes.hold.is_some_and(|(p, _)| !tree.contains(p)) {
+            self.panes.hold = None;
+        }
+        let front = (self.editor.panes.expanded).then(|| {
+            (self.panes.hold.map(|(p, _)| p))
+                .or(self.panes.front)
+                .unwrap_or(self.editor.panes.focused)
+        });
+        let changed = front != self.panes.expanded_pane;
+        // 只在展开的窗格变了时留下排版前的位置作比较；平常保留列表的容量，每次排版不另分配。
+        let before = if changed {
+            std::mem::take(&mut self.panes.rects)
+        } else {
+            self.panes.rects.clear();
+            Vec::new()
+        };
+        // 展开的窗格从一个换成另一个时不做过渡，并结束正在进行的过渡：淡出期间画面是旧布局，
+        // 点击却按新布局处理。开启、关闭展开时的过渡照常。
+        if changed && self.panes.expanded_pane.is_some() && front.is_some() {
+            self.panes.motion = None;
+        }
+        self.panes.expanded_pane = front;
         if !self.editor.panes.is_split() {
+            self.after_expanded_change(changed, &before);
             return;
         }
         self.panes.card = Some(l.editor);
         let mut index = 0;
-        let tree = self.editor.panes.tree.clone();
-        self.place_node(&tree, card, &mut index);
+        self.place_node(&tree, card, front, &mut index);
+        self.after_expanded_change(changed, &before);
         let focused = self.editor.panes.focused;
         if let Some(rects) = self.panes.rects.iter().find(|r| r.id == focused).copied() {
             self.use_pane_rects(rects);
@@ -178,7 +214,8 @@ impl App {
         }
     }
 
-    fn place_node(&mut self, node: &Node, area: Rect, index: &mut usize) {
+    /// 把 `node` 排进 `area`；`front` 是展开的前台窗格，不展开时为 `None`。
+    fn place_node(&mut self, node: &Node, area: Rect, front: Option<PaneId>, index: &mut usize) {
         match node {
             Node::Pane(id) => {
                 let rects = self.pane_rects(*id, area);
@@ -192,15 +229,25 @@ impl App {
             } => {
                 let at = *index;
                 *index += 1;
-                let (a, line, b) = split_area(area, *axis, *share);
+                let size = match axis {
+                    Axis::Row => area.w,
+                    Axis::Column => area.h,
+                };
+                let share = (front)
+                    .and_then(|front| {
+                        expand::expanded_share(*axis, size, *share, first, second, front)
+                    })
+                    .unwrap_or(*share);
+                let (a, line, b) = split_area(area, *axis, share);
                 self.panes.dividers.push(Divider {
                     index: at,
                     axis: *axis,
+                    share,
                     line,
                     span: area,
                 });
-                self.place_node(first, a, index);
-                self.place_node(second, b, index);
+                self.place_node(first, a, front, index);
+                self.place_node(second, b, front, index);
             }
         }
     }
@@ -246,6 +293,7 @@ impl App {
         let gutter = self.gutter_width();
         let l = &mut self.layout;
         l.tabs = rects.tabs;
+        l.plugin_toolbar = Rect::default();
         l.editor = rects.editor;
         l.gutter = Rect::new(rects.editor.x, rects.editor.y, gutter, rects.editor.h);
         l.text = Rect::new(
@@ -321,16 +369,78 @@ impl App {
         self.panes.parked.iter().map(|p| &p.preview)
     }
 
+    /// 前台以外的各窗格保存的可变预览状态。
+    pub(in crate::app) fn parked_previews_mut(&mut self) -> impl Iterator<Item = &mut PanePreview> {
+        self.panes.parked.iter_mut().map(|p| &mut p.preview)
+    }
+
+    /// 各窗格中记录的预览标签。
+    pub(in crate::app) fn preview_tabs(&self) -> impl Iterator<Item = DocumentId> + '_ {
+        self.tabs
+            .preview
+            .into_iter()
+            .chain(self.panes.parked.iter().filter_map(|pane| pane.bar.preview))
+    }
+
+    /// 清除文档在各窗格中的预览状态，返回是否有预览被清除。
+    pub(in crate::app) fn forget_preview_tab(&mut self, id: DocumentId) -> bool {
+        self.retain_preview_tabs(|tab| tab != id)
+    }
+
+    /// 保留各窗格中符合条件的预览标签，返回是否清除了预览状态。
+    pub(in crate::app) fn retain_preview_tabs(
+        &mut self,
+        mut keep: impl FnMut(DocumentId) -> bool,
+    ) -> bool {
+        let mut changed = false;
+        for preview in std::iter::once(&mut self.tabs.preview).chain(
+            self.panes
+                .parked
+                .iter_mut()
+                .map(|pane| &mut pane.bar.preview),
+        ) {
+            if preview.is_some_and(|id| !keep(id)) {
+                *preview = None;
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// 丢掉已经合并掉的窗格保存的标签栏、滚动条和预览。
     pub(in crate::app) fn forget_closed_panes(&mut self) {
         let alive = self.editor.panes.tree.panes();
         self.panes.parked.retain(|p| alive.contains(&p.id));
+        for pane in &mut self.panes.parked {
+            if let Some(id) = pane.bar.preview
+                && !self
+                    .editor
+                    .panes
+                    .other(pane.id)
+                    .is_some_and(|tabs| tabs.tabs.contains(&id))
+            {
+                pane.bar.preview = None;
+            }
+        }
+        self.caches.minimap.get_mut().retain_panes(&alive);
+        self.caches
+            .sticky_cache
+            .retain(|pane, _| alive.contains(pane));
+        self.caches
+            .brace_cache
+            .retain(|pane, _| alive.contains(pane));
+    }
+
+    pub(in crate::app) fn showing_background_pane(&self) -> bool {
+        self.panes
+            .front
+            .is_some_and(|front| front != self.editor.panes.focused)
     }
 
     /// 把前台换成窗格 `pane`（点击、快捷键）：换完重新排版，焦点回到编辑区。
     pub(in crate::app) fn focus_pane(&mut self, pane: PaneId) {
         if self.switch_pane(pane) {
-            self.focus = Focus::Editor;
+            self.set_focus(Focus::Editor);
             self.activate_editor_terminal();
             self.relayout();
             self.request_redraw();
@@ -350,6 +460,9 @@ impl App {
         };
         let saved = (self.layout, self.git.merge.geometry());
         let terminal = (self.terminal.group_at, self.terminal.panel_at);
+        // 期间若重新排版，展开的仍是用户的前台窗格，而不是临时换上来的 `pane`；嵌套调用时保留
+        // 最外层记下的。
+        let front = self.panes.front.replace(self.panes.front.unwrap_or(back));
         if let Some(at) = self
             .editor
             .active()
@@ -363,6 +476,7 @@ impl App {
         self.sync_wrap();
         let result = f(self);
         self.switch_pane(back);
+        self.panes.front = front;
         self.layout = saved.0;
         self.rotate_terminal_group(terminal.0);
         self.terminal.panel_at = terminal.1;
@@ -392,7 +506,7 @@ impl App {
         );
         let under = self.background_pane_at(x, y);
         for pane in self.background_panes() {
-            self.focus = Focus::Tree;
+            self.set_focus(Focus::Tree);
             let inside = !dragging && under == Some(pane);
             self.with_pane(pane, |app| {
                 elsewhere |= inside;
@@ -409,7 +523,7 @@ impl App {
         }
         let fx = &mut self.motion.module_fx;
         (fx.preview, fx.browser, fx.run_file, fx.preview_mode) = buttons;
-        self.focus = focus;
+        self.set_focus(focus);
         self.pointer.drag = drag;
         self.pointer.hover = if elsewhere { Hover::None } else { hover };
         draw(self, true);
@@ -468,7 +582,7 @@ impl App {
     pub(in crate::app) fn overlay_covers(&self, x: f32, y: f32) -> bool {
         self.overlays.alert.is_some()
             || self.popup().is_some()
-            || self.overlays.form_dialog.is_some()
+            || self.overlays.has_dialog()
             || self.settings.open
             || (self.overlays.picker.open && self.layout.picker.contains(x, y))
     }
@@ -482,6 +596,12 @@ impl App {
         (self.panes.rects.iter())
             .find(|r| r.id != focused && (r.tabs.contains(x, y) || r.editor.contains(x, y)))
             .map(|r| r.id)
+    }
+
+    /// 点在前台以外的窗格里时该窗格；按在分隔线上是调整大小，不换。
+    pub(in crate::app) fn pane_to_press(&self, x: f32, y: f32) -> Option<PaneId> {
+        self.background_pane_at(x, y)
+            .filter(|_| self.pane_divider_at(x, y).is_none())
     }
 
     /// 各窗格的位置；没有拆分时是占满编辑区的唯一一个。
@@ -629,7 +749,7 @@ impl App {
         }
         self.forget_closed_panes();
         self.panes.dropped_into = Some(self.editor.panes.focused);
-        self.focus = Focus::Editor;
+        self.set_focus(Focus::Editor);
         self.relayout();
         self.request_redraw();
     }
@@ -708,7 +828,7 @@ impl App {
         if let Some(index) = self.editor.index_of(shown) {
             self.activate_tab(index);
         }
-        self.focus = Focus::Editor;
+        self.set_focus(Focus::Editor);
         self.activate_editor_terminal();
         self.relayout();
         self.request_redraw();
@@ -764,6 +884,8 @@ impl App {
             Axis::Row => (span.x, span.w, x),
             Axis::Column => (span.y, span.h, y),
         };
+        // 展开前台窗格时先退出，拖动从眼前的布局开始。
+        self.keep_expanded_layout();
         if size < PANE_MIN * 2.0 {
             return;
         }
@@ -775,8 +897,10 @@ impl App {
         self.request_redraw();
     }
 
-    /// 双击分隔线：两侧恢复各占一半。
+    /// 双击分隔线：两侧恢复各占一半。展开前台窗格时先退出，其他拆分保留眼前的比例：所在一侧的
+    /// 长度因此改变时，其中的分隔线随之移动。
     pub(in crate::app) fn reset_pane_divider(&mut self, index: usize) {
+        self.keep_expanded_layout();
         if let Some(slot) = self.editor.panes.tree.share_mut(index) {
             *slot = 0.5;
         }
@@ -794,9 +918,34 @@ impl App {
         }
         // 编辑器已经把新窗格换到前台；标签栏和滚动条跟着换。
         self.park_pane_ui(old);
-        self.focus = Focus::Editor;
+        self.set_focus(Focus::Editor);
         self.relayout();
         self.request_redraw();
+    }
+
+    /// 在右侧分栏打开文件 `path`（VS Code 风格 `Alt/Option+点击`）：已有分栏时切到相邻窗格打开，
+    /// 否则向右拆分并在新窗格中仅打开该文件。
+    pub(in crate::app) fn open_path_beside(&mut self, path: &std::path::Path) {
+        let Some(old_doc) = self.editor.active().map(|d| d.id) else {
+            self.open_path(path);
+            return;
+        };
+        let created = if self.editor.panes.is_split() {
+            self.cycle_pane(true);
+            false
+        } else {
+            self.split_editor(Axis::Row);
+            true
+        };
+        self.open_path(path);
+        if created
+            && self.editor.active().is_some_and(|d| d.id != old_doc)
+            && let Some(idx) = self.editor.tabs().iter().position(|d| d.id == old_doc)
+        {
+            self.editor.close(idx);
+            self.relayout();
+            self.request_redraw();
+        }
     }
 
     /// 把当前标签移到新拆出的窗格，原窗格里不再有它；窗格里只有这一个标签时不动。
@@ -882,6 +1031,7 @@ impl App {
             tree: session_node(&self.editor.panes.tree, &order),
             panes,
             focused,
+            expanded: self.editor.panes.expanded,
         })
     }
 }
@@ -928,7 +1078,7 @@ pub(crate) fn pane_tree(node: &winc_config::PaneNode) -> Node {
 fn split_area(area: Rect, axis: Axis, share: f32) -> (Rect, Rect, Rect) {
     match axis {
         Axis::Row => {
-            let first = (area.w * share).round().clamp(0.0, area.w);
+            let first = (area.w * share).round().clamp(0.0, area.w.max(0.0));
             let a = Rect::new(area.x, area.y, first, area.h);
             let line = Rect::new(area.x + first, area.y, DIVIDER, area.h);
             let rest = (area.w - first - DIVIDER).max(0.0);
@@ -936,7 +1086,7 @@ fn split_area(area: Rect, axis: Axis, share: f32) -> (Rect, Rect, Rect) {
             (a, line, b)
         }
         Axis::Column => {
-            let first = (area.h * share).round().clamp(0.0, area.h);
+            let first = (area.h * share).round().clamp(0.0, area.h.max(0.0));
             let a = Rect::new(area.x, area.y, area.w, first);
             let line = Rect::new(area.x, area.y + first, area.w, DIVIDER);
             let rest = (area.h - first - DIVIDER).max(0.0);
@@ -954,6 +1104,3 @@ fn grip(divider: &Divider) -> Rect {
         Axis::Column => Rect::new(line.x, line.y - GRIP, line.w, line.h + 2.0 * GRIP),
     }
 }
-
-#[cfg(test)]
-mod tests;

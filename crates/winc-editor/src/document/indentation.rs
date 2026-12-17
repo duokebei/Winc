@@ -7,23 +7,45 @@ use winc_i18n::t;
 impl Document {
     /// 返回该文件的一级缩进。
     ///
-    /// 优先级从高到低：状态栏中的选择、`.editorconfig`、从文件内容检测出的缩进、语言的默认值。
+    /// 优先级从高到低：状态栏中的选择、`.editorconfig`、从文件内容检测出的缩进、用户在设置中
+    /// 指定的缩进（`editor.insertSpaces` 与 `editor.tabWidth`）、语言的默认值。
     pub fn indent(&self) -> Indent {
         if let Some(indent) = self.indent_override {
             return indent;
         }
-        let found = self
-            .detected_indent
-            .unwrap_or_else(|| Indent::of_unit(self.highlighter.language().indent_unit));
+        let found = self.detected_indent.unwrap_or_else(|| {
+            let spaces = self
+                .defaults
+                .user_insert_spaces
+                .or(self.editor_defaults().insert_spaces);
+            let lang = Indent::of_unit(self.highlighter.language().indent_unit);
+            match spaces {
+                Some(false) => Indent::Tabs,
+                Some(true) => {
+                    let width = self.defaults.user_indent_width.unwrap_or(match lang {
+                        Indent::Spaces(n) => n,
+                        Indent::Tabs => 4,
+                    });
+                    Indent::Spaces(width.clamp(1, 8))
+                }
+                None => match lang {
+                    Indent::Spaces(n) => {
+                        Indent::Spaces(self.defaults.user_indent_width.unwrap_or(n).clamp(1, 8))
+                    }
+                    Indent::Tabs => Indent::Tabs,
+                },
+            }
+        });
         self.editorconfig.indent(found).unwrap_or(found)
     }
 
     /// 返回一个 Tab 的显示宽度（显示列）。
     ///
-    /// 优先级从高到低：状态栏中的选择、`.editorconfig`、调用方给出的默认值。
+    /// 优先级从高到低：状态栏中的选择、`.editorconfig`、语言的编辑器默认值、调用方给出的默认值。
     pub fn tab_width(&self, default: usize) -> usize {
         self.tab_width_override
             .or(self.editorconfig.tab_width())
+            .or(self.editor_defaults().tab_width)
             .unwrap_or(default)
     }
 
@@ -128,19 +150,28 @@ impl Document {
         }
     }
 
-    /// 保存前按 `.editorconfig` 清理文本，返回是否有改动。
+    /// 保存前按 `.editorconfig` 清理文本，它没有写的项按设置 `defaults`；返回是否有改动。
     ///
     /// 清理包括删除行尾空白、统一换行符、末尾补换行，算一次修改，⌘Z 可以还原。`to` 是另存为
     /// 的新路径；`keep_caret` 为 `true` 时每个光标（选区）所在的行都不删除行尾空白，以免
     /// 自动保存时删掉用户正在输入的空格。多光标在清理后保留，撤销时也一并还原。
-    pub fn tidy_for_save(&mut self, to: Option<&Path>, keep_caret: bool) -> bool {
+    pub fn tidy_for_save(
+        &mut self,
+        to: Option<&Path>,
+        keep_caret: bool,
+        defaults: editorconfig::SaveDefaults,
+    ) -> bool {
         let Some(path) = to.or(self.path.as_deref()) else {
             return false;
         };
-        let config = editorconfig::lookup(path);
+        let mut config = editorconfig::lookup(path);
         if to.is_none() {
             self.editorconfig = config.clone();
         }
+        let markdown = self.highlighter.language().id == "markdown";
+        (config.trim_trailing_whitespace)
+            .get_or_insert(defaults.trim_trailing_whitespace && !markdown);
+        (config.insert_final_newline).get_or_insert(defaults.insert_final_newline);
         if !config.tidies() || self.readonly_reason().is_some() {
             return false;
         }

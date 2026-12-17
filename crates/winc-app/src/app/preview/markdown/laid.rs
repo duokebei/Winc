@@ -167,11 +167,15 @@ pub(crate) struct Key {
     pub(crate) images: u64,
     /// 代码块是否显示从 1 起的行号（见 `Cx::line_numbers`）。
     pub(crate) numbers: bool,
+    /// 代码块是否自动换行（见 `Cx::code_wrap`）。
+    pub(crate) code_wrap: bool,
     /// mermaid 图的高度上限（逻辑像素，见 `Cx::tall`）。
     pub(crate) tall: f32,
     /// 比正文宽的表格可以占用的两侧留白（逻辑像素，见 `Cx::bleed`）。
     /// 计入表格可用宽度，影响列宽和单元格的折行。
     pub(crate) bleed: (f32, f32),
+    /// 是否为标题显示编号（`markdown.numberHeadings`）。
+    pub(crate) headings: bool,
 }
 
 /// 重排之前各顶层块的排版和绘制位置，重排后据此计算过渡动画（见 `BlockMotion`）。
@@ -316,26 +320,11 @@ impl Before {
             if !moved || new[i].hash == old[j].entry.hash {
                 continue;
             }
-            let marks = |block: &LaidBlock| {
-                block
-                    .items
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(k, item)| match item {
-                        Item::Text { text, color, .. }
-                            if *color == muted && !text.trim().is_empty() =>
-                        {
-                            Some((k, Arc::clone(text)))
-                        }
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
-            };
-            let mut seen: HashMap<Arc<str>, usize> = HashMap::new();
-            for (_, text) in marks(&old[j].entry.block) {
+            let mut seen: HashMap<&str, usize> = HashMap::new();
+            for (_, text) in marks(&old[j].entry.block, muted) {
                 *seen.entry(text).or_default() += 1;
             }
-            let fresh: Box<[usize]> = marks(&new[i].block)
+            let fresh: Box<[usize]> = marks(&new[i].block, muted)
                 .into_iter()
                 .filter(|(_, text)| match seen.get_mut(text) {
                     Some(n) if *n > 0 => {
@@ -414,8 +403,18 @@ pub(crate) fn old_caret(
     if clicked == Some(source) && !app.scroll.keyed {
         return None;
     }
-    old.caret_point(source)
-        .map(|(_, y, _)| (source, y - old.pad))
+    // 只有显示着且在屏幕内的光标才作为基准：光标不显示（尚未开始编辑，可能停在上次的位置）或
+    // 在屏幕外时，以它为基准会使上方图片加载后增加的高度推动视口，停在文首阅读时尤其明显。
+    if !app.live_caret_shown() {
+        return None;
+    }
+    let (_, y, h) = old.caret_point(source)?;
+    let md = &app.preview.markdown;
+    let top = md.scroll();
+    if y + h < top || y > top + md.area.h {
+        return None;
+    }
+    Some((source, y - old.pad))
 }
 
 /// 重排后光标所在的那一行在屏幕上不动：光标换了叶子块时，上面的块从原文换回排版（或反过来），
@@ -483,6 +482,7 @@ pub(crate) fn lay_out(
     let folded = (app.editor.active()).and_then(|d| app.preview.markdown.folds.get(&d.id));
     let hidden = hidden_blocks(&sections, folded, live.map(|l| l.block));
     let near = near.filter(|_| parsed.blocks.len() > SHED_BLOCKS);
+    let numbers = key.headings.then(|| app.heading_numbers(parsed, source));
     let (blocks, tops, starts, chars, y, stale, wanted) = with_cx(app, frame, key, |cx, env| {
         let mut blocks = Vec::with_capacity(parsed.blocks.len());
         let mut tops = Vec::with_capacity(parsed.blocks.len());
@@ -503,6 +503,18 @@ pub(crate) fn lay_out(
                 n => winc_typeset::memo_key(|h| std::hash::Hash::hash(&(hash, n), h)),
             };
             cx.repeat = repeat;
+            // 编号的标题、目录按加上编号的样子排版，键带上编号：编号变了的块才重新排版。
+            let number = numbers.as_ref().and_then(|n| n.heading(i));
+            let contents = numbers.as_ref().and_then(|n| n.contents(i));
+            let hash = match (number, contents) {
+                (Some(number), _) => {
+                    winc_typeset::memo_key(|h| std::hash::Hash::hash(&(hash, number), h))
+                }
+                (None, Some(_)) => {
+                    winc_typeset::memo_key(|h| std::hash::Hash::hash(&(hash, "[TOC]"), h))
+                }
+                (None, None) => hash,
+            };
             // 收起的一节里的块不排版，占一个高度为 0 的空块，换一个键存：展开时重新排。
             if hidden[i] {
                 starts.push(chars);
@@ -551,7 +563,8 @@ pub(crate) fn lay_out(
                 if near.is_some() && fresh.is_multiple_of(SHED_BLOCKS) {
                     cx.memo.keep_only(std::iter::empty());
                 }
-                Arc::new(lay_block(cx, block, key.width, env, raw))
+                let block = contents.unwrap_or(block);
+                Arc::new(lay_block(cx, block, key.width, env, raw, number))
             });
             // 不在需要保留的范围内的块释放要画的项；显示原文的块（光标所在）总是保留。
             let far = near
@@ -667,15 +680,22 @@ impl Laid {
             .collect();
         if !entering.is_empty() {
             let key = self.key;
+            let numbers = key
+                .headings
+                .then(|| app.heading_numbers(parsed, self.source));
             let wanted = with_cx(app, frame, key, |cx, env| {
                 for i in entering {
                     let (block, hash) = (&parsed.blocks[i], parsed.hashes[i]);
+                    let number = numbers.as_ref().and_then(|n| n.heading(i));
+                    let contents = numbers.as_ref().and_then(|n| n.contents(i));
                     // 与整篇排版相同：有开合状态的块取它在内容相同的块中的序号。
                     cx.repeat = match has_toggles(block) {
                         true => parsed.hashes[..i].iter().filter(|&&h| h == hash).count() as u32,
                         false => 0,
                     };
-                    self.blocks[i].block = Arc::new(lay_block(cx, block, key.width, env, None));
+                    let block = contents.unwrap_or(block);
+                    let laid = lay_block(cx, block, key.width, env, None, number);
+                    self.blocks[i].block = Arc::new(laid);
                 }
                 std::mem::take(&mut cx.wanted)
             });
@@ -877,6 +897,39 @@ impl Laid {
             .iter()
             .position(|s| s.rect.contains(x, y))
             .map(|s| (i, s, block.scrolls[s].max()))
+    }
+
+    /// 返回第 `at` 个字符所在行在整份文字中的范围（不含换行符）。块内按换行分行，自动换行显示的
+    /// 段落算一行。
+    pub(crate) fn line_range(&self, at: usize) -> Option<(usize, usize)> {
+        let i = self.starts.partition_point(|&s| s <= at).checked_sub(1)?;
+        let start = self.starts[i];
+        let text: Vec<char> = self.blocks.get(i)?.block.text.chars().collect();
+        let here = (at - start).min(text.len());
+        let from = (text[..here].iter().rposition(|&c| c == '\n')).map_or(0, |p| p + 1);
+        let to = (text[here..].iter().position(|&c| c == '\n')).map_or(text.len(), |p| here + p);
+        Some((start + from, start + to))
+    }
+
+    /// 若字符范围 `from..to` 完全位于同一个代码块内，返回该代码块在整份文字中的字符范围。
+    pub(crate) fn code_range(&self, from: usize, to: usize) -> Option<(usize, usize)> {
+        let i = self.starts.partition_point(|&s| s <= from).checked_sub(1)?;
+        let start = self.starts[i];
+        let block = &self.blocks.get(i)?.block;
+        if to > start + block.chars {
+            return None;
+        }
+        let (a, b) = (from - start, to - start);
+        block.items.iter().find_map(|item| match item {
+            Item::Code {
+                diagram: false,
+                chars,
+                ..
+            } if !chars.is_empty() && a >= chars.start && b <= chars.end => {
+                Some((start + chars.start, start + chars.end))
+            }
+            _ => None,
+        })
     }
 
     /// 返回整份文字里第 `from` 到 `to` 个字符。
@@ -1371,8 +1424,16 @@ pub(crate) const COPY: &str = "\u{1}copy:";
 /// 图的全屏按钮的「链接」地址：点击后全屏查看 `MarkdownPreview::expand` 中的图。
 pub(crate) const EXPAND: &str = "\u{1}expand";
 
+/// 代码块的「在终端中运行」按钮的「链接」地址：点击后把复制按钮所在代码块的代码送到终端执行
+/// （见 `App::run_in_terminal`）。
+pub(crate) const RUN: &str = "\u{1}run";
+/// 代码块的「自动换行」切换按钮的「链接」地址：点击后在自动换行与横向滚动之间切换并记住状态。
+pub(crate) const CODE_WRAP: &str = "\u{1}code-wrap";
+
 /// 勾选框链接的地址前缀，其后为 `[ ]` 在原文中的位置（字节偏移）；点击时切换勾选状态。
 pub(crate) const TASK: &str = "\u{1}task:";
+/// 代码块语言按钮链接的地址前缀，其后为代码块在原文中的位置（字节偏移）；点击时弹出语言菜单。
+pub(crate) const CODE_LANGUAGE: &str = "\u{1}code-language:";
 /// 标题折叠箭头的地址前缀，其后为标题的键（`Section::key`）；点击时收起或展开这一节。
 pub(crate) const FOLD: &str = "\u{1}fold:";
 /// 表格工具栏按钮链接的地址前缀，其后为操作名（见 [`table_tools`]）。
@@ -1405,4 +1466,18 @@ pub(crate) fn anchor_box(app: &App, anchor: &str) -> Option<(f32, f32)> {
         }?;
         Some((top + y, h))
     })
+}
+
+/// `block` 中次要色 `muted` 的非空文字项（标记）：（序号，文字）。
+fn marks(block: &LaidBlock, muted: Color) -> Vec<(usize, &str)> {
+    let mut marks = Vec::new();
+    for (k, item) in block.items.iter().enumerate() {
+        if let Item::Text { text, color, .. } = item
+            && *color == muted
+            && !text.trim().is_empty()
+        {
+            marks.push((k, &**text));
+        }
+    }
+    marks
 }

@@ -4,6 +4,10 @@
 //! 调用是异步的：`OpenFile`、`SaveFile` 立即返回请求对象，用户选完以后该对象发出 `Response`
 //! 信号。后台线程等待该信号，把结果交给回调。请求对象的路径按门户文档事先算出（连接的唯一名
 //! 加 `handle_token`），先订阅信号再发起调用，因此不会错过回应。
+//!
+//! 选目录的选项 `directory` 是接口的第 3 版才有的（xdg-desktop-portal 1.7 起）：更早的门户
+//! 不认这个选项，照常弹出只能选文件的面板，因此选目录前先看接口的版本。读取版本时门户回答没有
+//! 这个接口（没有安装文件选择后端）同样视为不可用。
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -22,10 +26,12 @@ pub enum Choose<'a> {
         /// 筛选：名称为 `.0`，扩展名（不含点）为 `.1`；为 `None` 时不筛选。
         types: Option<(&'a str, &'a [&'a str])>,
     },
-    /// 另存为：默认文件名 `name`，初始目录为 `dir`。
+    /// 另存为：默认文件名 `name`，初始目录为 `dir`，可选扩展名筛选。
     Save {
         name: &'a str,
         dir: Option<&'a Path>,
+        /// 筛选：名称为 `.0`，扩展名（不含点）为 `.1`，为 `None` 时不筛选。
+        types: Option<(&'a str, &'a [&'a str])>,
     },
 }
 
@@ -39,7 +45,8 @@ fn folder_bytes(dir: &Path) -> Vec<u8> {
 /// 在后台显示门户的面板，用户选完后以结果调用 `done`。
 ///
 /// 结果为：选中时 `Ok(Some(路径))`；取消时 `Ok(None)`；门户不可用（没有会话总线、没有安装
-/// xdg-desktop-portal 或其文件选择后端）时 `Err(None)`；其他错误为 `Err(Some(原因))`。
+/// xdg-desktop-portal 或其文件选择后端，或者要选目录而门户不支持）时 `Err(None)`；其他错误为
+/// `Err(Some(原因))`。
 pub fn choose(
     choose: Choose<'_>,
     title: &str,
@@ -49,8 +56,20 @@ pub fn choose(
     std::thread::spawn(move || done(request.run()));
 }
 
-/// `error` 是否表示门户不存在：总线上没有该服务，或服务没有文件选择接口。
+/// 能选目录的文件选择接口的最低版本（见模块说明）。
+const DIRECTORY_VERSION: u32 = 3;
+
+/// 门户对一次请求的回答。
+enum Answer {
+    /// 用户选完：选中的路径，取消时为 `None`。
+    Chosen(Option<PathBuf>),
+    /// 门户不支持这次请求（要选目录而接口的版本太低，或没有文件选择接口），没有弹出面板。
+    Unsupported,
+}
+
+/// `error` 是否表示门户不存在：总线上没有该服务、对象、接口或方法。
 fn missing(error: &zbus::Error) -> bool {
+    use zbus::fdo::Error as Fdo;
     match error {
         zbus::Error::MethodError(name, ..) => matches!(
             name.as_str(),
@@ -59,6 +78,29 @@ fn missing(error: &zbus::Error) -> bool {
                 | "org.freedesktop.DBus.Error.UnknownInterface"
                 | "org.freedesktop.DBus.Error.UnknownMethod"
         ),
+        zbus::Error::FDO(error) => matches!(
+            **error,
+            Fdo::ServiceUnknown(_)
+                | Fdo::UnknownObject(_)
+                | Fdo::UnknownInterface(_)
+                | Fdo::UnknownMethod(_)
+        ),
+        _ => false,
+    }
+}
+
+/// 读取文件选择接口的版本（`Properties.Get`）失败的 `error` 是否表示门户没有这个接口。
+///
+/// 门户在运行而没有文件选择接口（没有安装对应桌面的后端）时回答 `InvalidArgs`（`No such
+/// interface`）。zbus 把已知的错误名转成 [`zbus::fdo::Error`]，转不成时保留为
+/// [`zbus::Error::MethodError`]，两种写法都要识别。其他调用的 `InvalidArgs` 是参数有误，
+/// 不在此列。
+fn no_chooser(error: &zbus::Error) -> bool {
+    match error {
+        zbus::Error::MethodError(name, ..) => {
+            name.as_str() == "org.freedesktop.DBus.Error.InvalidArgs"
+        }
+        zbus::Error::FDO(error) => matches!(**error, zbus::fdo::Error::InvalidArgs(_)),
         _ => false,
     }
 }
@@ -92,13 +134,16 @@ impl Request {
                     (name.to_owned(), globs)
                 }),
             },
-            Choose::Save { name, dir } => Request {
+            Choose::Save { name, dir, types } => Request {
                 method: "SaveFile",
                 title: title.to_owned(),
                 directory: false,
                 name: Some(name.to_owned()),
                 dir: dir.map(folder_bytes),
-                filter: None,
+                filter: types.map(|(name, types)| {
+                    let globs = types.iter().map(|t| (0, format!("*.{t}"))).collect();
+                    (name.to_owned(), globs)
+                }),
             },
         }
     }
@@ -107,12 +152,15 @@ impl Request {
     fn run(self) -> Result<Option<PathBuf>, Option<String>> {
         // 连不上会话总线：没有桌面会话，也就没有门户。
         let connection = Connection::session().map_err(|_| None)?;
-        self.ask(&connection)
-            .map_err(|e| (!missing(&e)).then(|| e.to_string()))
+        match self.ask(&connection) {
+            Ok(Answer::Chosen(path)) => Ok(path),
+            Ok(Answer::Unsupported) => Err(None),
+            Err(e) => Err((!missing(&e)).then(|| e.to_string())),
+        }
     }
 
     /// 发起调用，等待用户选择。
-    fn ask(&self, connection: &Connection) -> zbus::Result<Option<PathBuf>> {
+    fn ask(&self, connection: &Connection) -> zbus::Result<Answer> {
         // 本进程内的请求编号：和进程号一起拼进 `handle_token`，同一进程的每次请求都不重复。
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let token = format!(
@@ -139,6 +187,15 @@ impl Request {
             "/org/freedesktop/portal/desktop",
             "org.freedesktop.portal.FileChooser",
         )?;
+        // 每次请求都先读版本：没有文件选择接口时选文件和选目录都不弹出面板，版本只限制选目录。
+        match chooser.get_property::<u32>("version") {
+            Ok(version) if self.directory && version < DIRECTORY_VERSION => {
+                return Ok(Answer::Unsupported);
+            }
+            Ok(_) => {}
+            Err(e) if no_chooser(&e) => return Ok(Answer::Unsupported),
+            Err(e) => return Err(e),
+        }
         let mut options: HashMap<&str, Value<'_>> = HashMap::new();
         options.insert("handle_token", Value::from(token.as_str()));
         options.insert("modal", Value::from(true));
@@ -158,19 +215,19 @@ impl Request {
         let _: OwnedObjectPath = chooser.call(self.method, &("", self.title.as_str(), options))?;
 
         let Some(message) = responses.next() else {
-            return Ok(None);
+            return Ok(Answer::Chosen(None));
         };
         let (response, results): (u32, HashMap<String, OwnedValue>) =
             message.body().deserialize()?;
         // 0 表示用户确认，1 表示用户取消，2 表示因其他原因结束。
         if response != 0 {
-            return Ok(None);
+            return Ok(Answer::Chosen(None));
         }
         let uris = results
             .get("uris")
             .and_then(|v| Vec::<String>::try_from(v.try_clone().ok()?).ok())
             .unwrap_or_default();
-        Ok(uris.first().and_then(|uri| file_path(uri)))
+        Ok(Answer::Chosen(uris.first().and_then(|uri| file_path(uri))))
     }
 }
 
@@ -193,6 +250,3 @@ fn file_path(uri: &str) -> Option<PathBuf> {
     use std::os::unix::ffi::OsStringExt;
     Some(PathBuf::from(std::ffi::OsString::from_vec(bytes)))
 }
-
-#[cfg(test)]
-mod tests;

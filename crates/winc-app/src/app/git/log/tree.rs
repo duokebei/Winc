@@ -4,7 +4,7 @@
 //! 文件的排法和详情一栏相同（[`log_file_rows`]），收起的目录各记各的。侧栏的提交视图始终是
 //! 工作区的改动。
 
-use super::details::{RowsKey, RowsShape, log_file_rows};
+use super::details::{RowsKey, RowsShape, dirs_open, log_file_rows, tree_dirs};
 use super::*;
 use crate::app::diff::DIFF_FILES_MIN;
 
@@ -67,6 +67,35 @@ impl App {
         });
     }
 
+    /// 日志详情 `view` 列出的文件中，差异标签正在显示的一个（文件列表中的下标）；差异标签已经
+    /// 关闭，或显示的不是这次提交（比较）的文件时为 `None`。
+    ///
+    /// 在差异标签中换看别的文件（文件栏、上一个或下一个文件）时随之改变。
+    pub(crate) fn log_details_shown_file(
+        &self,
+        view: &winc_editor::git::log::LogView,
+    ) -> Option<usize> {
+        let tree = self.git.log.tree.as_ref()?;
+        self.editor.document(self.git.log.preview?)?;
+        let source = &tree.source;
+        let (old, new, worktree) = match &view.compare {
+            Some(compare) => (
+                Some(compare.from.as_str()),
+                compare.to.as_str(),
+                compare.worktree,
+            ),
+            None => {
+                let details = view.details.as_ref()?;
+                (details.base.as_deref(), details.oid.as_str(), false)
+            }
+        };
+        let same = view.root.as_deref() == Some(source.root.as_path())
+            && source.old.as_deref() == old
+            && source.new == new
+            && source.worktree == worktree;
+        same.then_some(tree.selected)
+    }
+
     /// 返回按文件栏的顺序（收起的目录也算），与当前文件相邻的文件：（下标，在这个顺序中的
     /// 位置）；`forward` 为 `true` 时取下一个，没有时返回 `None`。
     pub(super) fn log_diff_neighbor(&self, forward: bool) -> Option<(usize, usize)> {
@@ -127,6 +156,25 @@ impl App {
         self.request_redraw();
     }
 
+    /// 收起文件栏里当前文件组的全部目录；已经全部收起时全部展开。不播放收起、展开的动画。
+    pub(in crate::app) fn fold_all_log_files(&mut self) {
+        let Some(open) = dirs_open(&self.log_files_rows()) else {
+            return;
+        };
+        let Some(tree) = &self.git.log.tree else {
+            return;
+        };
+        let source = &tree.source;
+        let id = source.id();
+        let dirs = match open {
+            true => tree_dirs(Some(&source.root), &source.files, self.diff_files_shape()),
+            false => HashSet::new(),
+        };
+        self.git.log.files.folds.set_all(&id, dirs);
+        self.git.log.panel_fold = None;
+        self.request_redraw();
+    }
+
     /// 文件栏里第 `i` 个文件的悬停提示：截短或改过名时写完整路径，否则为 `None`。
     pub(crate) fn log_diff_file_tip(&self, i: usize) -> Option<String> {
         let tree = self.git.log.tree.as_ref()?;
@@ -147,7 +195,10 @@ impl App {
 
     /// 文件栏是否平铺：切换过时按这里记下的，否则同提交视图。
     pub(crate) fn diff_files_flat(&self) -> bool {
-        !self.state.diff_files_tree.unwrap_or(self.state.commit_tree)
+        !self
+            .state
+            .diff_files_tree
+            .unwrap_or_else(|| self.git_commit_tree_on())
     }
 
     /// 在平铺与树之间切换文件栏，记进状态文件；正在看的文件保持露出。

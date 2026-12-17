@@ -7,12 +7,16 @@
 //!
 //! 模块关闭时命令不可用，不启动 `ssh`；关闭模块会断开已有的连接。
 
+mod forwards;
+pub(crate) mod hosts;
 pub(crate) mod mounts;
 pub(crate) mod passwords;
 pub(crate) mod picker;
+pub(crate) mod ports;
 mod programs;
 mod shell_setup;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -35,12 +39,7 @@ use crate::app::{App, TextField, UserEvent};
 use crate::askpass::{Listener, Question};
 use crate::layout::DialogPart;
 
-#[cfg(test)]
-use programs::is_system;
-use programs::programs;
-pub(crate) use shell_setup::{Setup, shell_pending, shell_ready, shells};
-#[cfg(all(test, unix))]
-pub(crate) use shell_setup::{set_shell_ready, set_shells};
+pub(crate) use shell_setup::{Setup, prepare_scripts, script_root, shell_pending, shells};
 
 /// 取得目录在远端的真实路径的脚本，参数是用户输入的目录或项目文件。
 ///
@@ -138,11 +137,17 @@ pub(crate) struct RemoteState {
     stepping: bool,
     /// 选择面板在后台读好的目录。
     pub(in crate::app) listed: picker::Listings,
+    /// 本次运行中在各主机上浏览到的位置：（主目录，最后浏览的目录），再浏览该主机时从这里开始
+    /// （见 [`App::browse_host`]）。主目录未知时为空。
+    pub(in crate::app) visited: HashMap<Target, (String, String)>,
     /// 正在进行的连接成功、打开目录之后要打开的文件，及参数中写的目录（见
     /// [`App::open_remote`]）；没有时为 `None`。
     files: Option<(PathBuf, Vec<crate::cli::Target>)>,
     /// 连接成功后要打开的项目文件，其第一个目录在远端（见 [`App::open_folder`]）。
     pub(in crate::app) project: Option<PathBuf>,
+    /// 连上主机后没能恢复的、为它记住的转发：留在转发菜单里，由用户重试或不再记住。再次连上
+    /// 同一台主机、转发成功或不再记住时移除。
+    pub(in crate::app) unrestored: Vec<(Target, winc_config::ForwardPort)>,
 }
 
 impl Default for RemoteState {
@@ -161,8 +166,10 @@ impl Default for RemoteState {
             paused: false,
             stepping: false,
             listed: picker::Listings::default(),
+            visited: HashMap::new(),
             files: None,
             project: None,
+            unrestored: Vec::new(),
         }
     }
 }
@@ -476,14 +483,15 @@ type Notify = Arc<dyn Fn(Signal) + Send + Sync>;
 /// 状况变化时调用 `notify`。
 fn connect(
     target: &Target,
+    integrate: bool,
     listener: Option<&Listener>,
     notify: Option<&Notify>,
     abort: &remote::Abort,
     report: &dyn Fn(Stage),
 ) -> Result<(), String> {
     let deploy = Deploy {
-        dir: String::new(),
-        programs: programs(),
+        dir: hosts::server_dir(target).unwrap_or_default(),
+        programs: programs::programs(),
     };
     if deploy.programs.is_empty() {
         return Err(t!("workspace-remote-no-server").to_owned());
@@ -508,6 +516,13 @@ fn connect(
         ConnectError::Unsupported(system) => {
             t!("workspace-remote-unsupported-system", system = system)
         }
+        ConnectError::TimedOut => t!("workspace-remote-install-timed-out").to_owned(),
+        // 取出的内容不对时没有原因，按下载的内容不对说明。
+        ConnectError::Fetch(reason) if reason.is_empty() => {
+            let reason = crate::web::Failure::Invalid.message();
+            t!("workspace-remote-download-failed", error = reason)
+        }
+        ConnectError::Fetch(reason) => t!("workspace-remote-download-failed", error = reason),
         other => other.to_string(),
     };
     // 已知是登录 shell 为 cmd 或 PowerShell 的 Windows 主机时直接用那里的命令，不再先探测一次。
@@ -540,14 +555,12 @@ fn connect(
         connection.on_close(move || notify(Signal::Ended));
         connection.on_stall(move || stalled(Signal::Health));
     }
-    remote::register(target.clone(), connection);
     // 在另一个线程上写集成脚本，不阻塞打开目录；那台主机上的终端在结束后启动。
     let done = notify.cloned().map(|notify| {
         let done: Box<dyn Fn() + Send> = Box::new(move || notify(Signal::Shells));
         done
     });
-    let setup = Setup::begin(target, done);
-    std::thread::spawn(move || setup.run());
+    Setup::begin(target, done).start(connection, deploy.dir, integrate);
     Ok(())
 }
 
@@ -636,12 +649,16 @@ fn turn(target: &Target) -> Arc<Mutex<()>> {
 /// 连接 `target`（已有连接时沿用）并取得 `folder` 的虚拟路径。
 fn open(
     target: &Target,
+    integrate: bool,
     folder: &str,
     listener: Option<&Listener>,
     notify: Option<&Notify>,
     abort: &remote::Abort,
     report: &dyn Fn(Stage),
 ) -> Outcome {
+    if abort.is_aborted() {
+        return Err(t!("workspace-remote-canceled").to_owned());
+    }
     let turn = turn(target);
     let _held = loop {
         match turn.try_lock() {
@@ -655,13 +672,13 @@ fn open(
     };
     let existing = remote::is_connected(target);
     if !existing {
-        connect(target, listener, notify, abort, report)?;
+        connect(target, integrate, listener, notify, abort, report)?;
     }
     match resolve(target, folder, abort) {
         Ok(outcome) => outcome,
         // 沿用的连接已经中断：重新连接一次。用户取消之后不再连接。
         Err(_) if existing && !abort.is_aborted() => {
-            connect(target, listener, notify, abort, report)?;
+            connect(target, integrate, listener, notify, abort, report)?;
             resolve(target, folder, abort).map_err(|e| e.to_string())?
         }
         Err(error) => Err(error.to_string()),
@@ -672,6 +689,17 @@ impl App {
     /// 远程模块是否启用。
     pub(crate) fn remote_enabled(&self) -> bool {
         self.config.remote_enabled.unwrap_or(false)
+    }
+
+    /// 在后台整理本机缓存的远端服务进程，远程模块打开着时预先取得最常用的一个（见
+    /// [`programs::maintain`]）。`startup` 为真时在本进程中只做一次：每个窗口启动时都会调用。
+    pub(in crate::app) fn prepare_remote_servers(&self, startup: bool) {
+        static STARTED: std::sync::Once = std::sync::Once::new();
+        let prefetch = self.remote_enabled();
+        match startup {
+            true => STARTED.call_once(|| programs::maintain(prefetch)),
+            false => programs::maintain(prefetch),
+        }
     }
 
     /// 连接主机 `host`（项目名菜单中列出的主机），连接后在面板中浏览其上的目录。
@@ -729,9 +757,11 @@ impl App {
         FormPlan {
             enabled: !host.is_empty() && problem.is_none(),
             problem: problem.map(str::to_owned),
+            problem_in: None,
             confirm: match (dialog.running, self.remote_stage()) {
                 (None, _) => t!("workspace-remote-dialog-connect"),
                 (Some(_), None) => t!("workspace-remote-dialog-connecting"),
+                (Some(_), Some(Stage::Fetching)) => t!("workspace-remote-dialog-preparing"),
                 (Some(_), Some(Stage::Uploading)) => t!("workspace-remote-dialog-installing"),
                 (Some(_), Some(Stage::Starting)) => t!("workspace-remote-dialog-starting"),
             },
@@ -928,7 +958,13 @@ impl App {
         let wake = self.link.proxy.clone();
         let staged = wake.clone();
         let questions = self.remote.questions.0.clone();
+        let shell = self.format.formatter.shell().clone();
+        let integrate = self.config.terminal_shell_integration != Some(false);
         self.spawn_blocking_then(UserEvent::RemoteConnected, move || {
+            // 首次连接也要在启动 ssh -G 之前取到登录环境，避免与窗口启动或恢复现场竞速。
+            if cfg!(unix) && std::env::var_os("TERM").is_none() {
+                shell.resolve();
+            }
             // 端点只在连接期间存在，`listener` 在任务结束时被丢弃。
             let notify = wake.clone().map(|proxy| {
                 let target = target.clone();
@@ -962,7 +998,9 @@ impl App {
                 }
             };
             let (listener, notify) = (listener.as_ref(), notify.as_ref());
-            let outcome = open(&target, &folder, listener, notify, &abort, &report);
+            let outcome = open(
+                &target, integrate, &folder, listener, notify, &abort, &report,
+            );
             *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(outcome);
         });
     }
@@ -973,21 +1011,6 @@ impl App {
         stage.filter(|_| self.remote.connecting.is_some())
     }
 
-    /// 测试用：让连接对话框显示连接 `host` 到了阶段 `stage`（`None` 表示还在连接网络或登录），
-    /// 不实际连接。连接中各阶段一闪而过，截图借此检查每一种状态。
-    #[cfg(test)]
-    pub(in crate::app) fn pretend_connecting(&mut self, host: &str, stage: Option<Stage>) {
-        if let Some(dialog) = &mut self.overlays.form_dialog {
-            dialog.running = Some(CONNECTING);
-        }
-        self.remote.connecting = Target::with_port(host, None);
-        *self
-            .remote
-            .stage
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = stage;
-    }
-
     /// 连接到达了新的阶段：更新右上角的提示；连接对话框按钮上的字在绘制时读取。
     pub(in crate::app) fn remote_stage_changed(&mut self) {
         let (Some(stage), Some(target)) = (self.remote_stage(), &self.remote.connecting) else {
@@ -996,6 +1019,7 @@ impl App {
         if self.notices.shows(NoticeKey::Connect) {
             let host = target.as_str();
             let message = match stage {
+                Stage::Fetching => t!("workspace-remote-preparing", host = host),
                 Stage::Uploading => t!("workspace-remote-installing", host = host),
                 Stage::Starting => t!("workspace-remote-starting", host = host),
             };
@@ -1024,6 +1048,9 @@ impl App {
             other => other,
         };
         self.settle_remote_password(target.as_str(), outcome.is_ok());
+        if outcome.is_ok() && self.remote_enabled() {
+            self.restore_port_forwards(&target);
+        }
         // 连接的提示到此为止；它的按钮已经没有可取消的对象。
         self.dismiss_notice(NoticeKey::Connect);
         // 经对话框连接：失败的原因写在对话框里（用户取消了询问时不写），改了可以再连。
@@ -1082,8 +1109,12 @@ impl App {
                 let folder = reached.into_folder();
                 self.remote.lost = false;
                 if self.editor.root() == Some(folder.as_path()) {
-                    // 重新连接到已打开的目录：按窗口重新获得焦点处理，重读文件树和文档。
+                    // 重新连接到已打开的目录：按窗口重新获得焦点处理，重读文件树和文档。断开期间
+                    // 主机的系统未知，插件按系统筛选的贡献也要重新收集。
                     self.check_disk();
+                    if self.plugins.is_some() {
+                        self.refresh_plugins();
+                    }
                 } else {
                     self.open_folder(&folder);
                 }
@@ -1377,54 +1408,29 @@ Host -oProxyCommand=x a;b
         assert!(wild("", "") && wild("**", ""));
     }
 
-    #[test]
-    fn only_files_named_after_a_system_are_server_programs() {
-        for name in ["Linux-x86_64", "Linux-aarch64", "Darwin-arm64"] {
-            assert!(is_system(name), "{name}");
-        }
-        // 构建目录中带哈希后缀的文件、调试信息和其他附属文件。
-        for name in [
-            "",
-            "0a1b2c3d4e5f6071",
-            "Linux-x86_64.d",
-            "Linux-",
-            "-x86_64",
-            "a-b-c",
-        ] {
-            assert!(!is_system(name), "{name}");
-        }
-    }
-
     /// 经真实的 `ssh` 连接并取得主目录：需要环境变量 `WINC_TEST_SSH_TARGET`（免输入即可登录的
     /// 主机）和 `WINC_SERVER_DIR`（其中有该主机所用系统的服务进程）。
     #[test]
     #[ignore = "需要一台可以免输入登录的主机"]
     fn over_ssh() {
         let target = Target::new(&std::env::var("WINC_TEST_SSH_TARGET").unwrap()).unwrap();
-        let home = open(&target, "~", None, None, &remote::Abort::default(), &|_| {})
-            .unwrap()
-            .into_folder();
+        let visit = |folder| {
+            open(
+                &target,
+                true,
+                folder,
+                None,
+                None,
+                &remote::Abort::default(),
+                &|_| {},
+            )
+        };
+        let home = visit("~").unwrap().into_folder();
         assert!(winc_backend::fs::is_dir(&home), "{}", home.display());
-        let sub = open(
-            &target,
-            ".ssh",
-            None,
-            None,
-            &remote::Abort::default(),
-            &|_| {},
-        )
-        .unwrap()
-        .into_folder();
+        let sub = visit(".ssh").unwrap().into_folder();
         assert_eq!(sub, home.join(".ssh"));
         // 不存在的目录：给出主目录和仍然存在的最近一级上级目录。
-        let missing = open(
-            &target,
-            "/winc/no/such/folder",
-            None,
-            None,
-            &remote::Abort::default(),
-            &|_| {},
-        );
+        let missing = visit("/winc/no/such/folder");
         let Ok(Reached::Missing {
             wanted,
             home: found,
@@ -1442,14 +1448,7 @@ Host -oProxyCommand=x a;b
         let gone = home.join(".ssh/winc-no-such-folder/inner");
         let gone = winc_backend::locate(&gone).unwrap().path;
         let gone = String::from_utf8_lossy(&gone).into_owned();
-        let missing = open(
-            &target,
-            &gone,
-            None,
-            None,
-            &remote::Abort::default(),
-            &|_| {},
-        );
+        let missing = visit(&gone);
         assert!(
             matches!(&missing, Ok(Reached::Missing { nearest, .. }) if *nearest == sub),
             "{missing:?}"
@@ -1458,19 +1457,20 @@ Host -oProxyCommand=x a;b
         // 那台主机上登录 shell 的 `PATH` 和按名字查找程序：格式化工具由此找到。
         let path = winc_editor::remote_env::login_path(&home).unwrap();
         assert!(path.split(':').any(|dir| dir == "/usr/bin"), "{path}");
-        let sh = winc_editor::remote_env::find_program(&home, "sh").unwrap();
+        let names = ["sh".to_owned(), "winc-no-such-tool".to_owned()];
+        let found = winc_editor::remote_env::find_programs(&target, &names).unwrap();
+        let sh = found[0].as_deref().unwrap();
         assert!(sh.is_absolute() && sh.ends_with("sh"), "{}", sh.display());
-        assert_eq!(
-            winc_editor::remote_env::find_program(&home, "winc-no-such-tool"),
-            None
-        );
+        assert_eq!(found[1], None);
 
         // shell 集成脚本在连接之后写到那台主机上，只有用户本人可以读；shell 随后列出。
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while shell_pending(&target) && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        assert!(shell_ready(&target));
+        assert!(
+            script_root(&target).is_some_and(|dir| dir.ends_with(winc_pty::scripts::REMOTE_DIR))
+        );
         let found = shells(&target);
         assert!(found.iter().all(|shell| shell.command.starts_with('/')));
         assert!(!found.is_empty());

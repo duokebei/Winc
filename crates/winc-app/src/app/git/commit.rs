@@ -14,7 +14,7 @@ mod ignore;
 mod reformat;
 mod strip;
 pub(in crate::app) use actions::COMMITTED_SHOWN;
-pub(crate) use actions::{PUSH_PREVIEW, PushIntent, RollbackTo, SyncState};
+pub(crate) use actions::{PUSH_PREVIEW, PushIntent, PushSource, RollbackTo, SyncState};
 pub(crate) use compose::{AUTHOR_COMMITS, OWN_MESSAGES};
 pub use ignore::IgnoreKind;
 mod history;
@@ -30,9 +30,10 @@ use stash::STASH_GAP;
 pub(crate) use stash::StashLine;
 pub(crate) use strip::ActionStrip;
 mod drawer;
-pub(crate) use drawer::{DRAWER_CLOSED, DRAWER_TOP, Drawer};
+pub(crate) use drawer::*;
 mod worktrees;
 pub(crate) use worktrees::WorktreeLine;
+mod changelists;
 mod into;
 mod last;
 mod menu;
@@ -166,7 +167,7 @@ pub(crate) enum CommitName {
 /// 改动列表里的一组。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CommitGroup {
-    /// 暂存区视图中为未暂存的更改（含未跟踪的文件），勾选式下为已跟踪文件的更改，默认勾选。
+    /// 暂存区视图中为未暂存的更改（含未跟踪的文件），勾选式下为已跟踪文件的默认列表，默认勾选。
     Changes,
     /// 合并、拣选、变基时有冲突的文件。
     ///
@@ -176,38 +177,22 @@ pub enum CommitGroup {
     Untracked,
     /// 暂存区中有内容的文件；只在暂存区视图中有。只暂存了一部分的文件同时列在「更改」一组。
     Staged,
+    /// 用户自定义的本地变更列表（仅勾选式下有），以仓库内稳定编号标识。
+    Custom(u32),
 }
 
 impl CommitGroup {
-    /// 各组在列表中自上而下的顺序。
-    pub const ALL: [CommitGroup; CommitGroup::COUNT] = [
-        CommitGroup::Conflicts,
-        CommitGroup::Staged,
-        CommitGroup::Changes,
-        CommitGroup::Untracked,
-    ];
-    /// 组的个数。
-    pub const COUNT: usize = 4;
-}
-
-impl CommitGroup {
-    /// 组的标题。
+    /// 内置组的默认标题；自定义列表请使用 [`CommitState::group_title`]。
     pub fn title(self) -> &'static str {
         match self {
-            CommitGroup::Changes => t!("git-commit-group-changes"),
+            CommitGroup::Changes | CommitGroup::Custom(_) => t!("git-commit-group-changes"),
             CommitGroup::Conflicts => t!("git-commit-group-conflicts"),
             CommitGroup::Untracked => t!("git-commit-group-untracked"),
             CommitGroup::Staged => t!("git-commit-group-staged"),
         }
     }
 
-    fn index(self) -> usize {
-        self as usize
-    }
-
-    /// `entry` 是否属于这一组；`staging` 表示是否为暂存区视图。
-    ///
-    /// 暂存区视图中，部分暂存的文件同时属于「暂存的更改」和「更改」。
+    /// 无自定义列表上下文时判断 `entry` 是否属于内置组；有自定义列表时请用 [`CommitState::group_holds`]。
     pub fn holds(self, entry: &Entry, staging: bool) -> bool {
         let plain = !entry.conflicted();
         match self {
@@ -216,6 +201,7 @@ impl CommitGroup {
             CommitGroup::Changes if staging => plain && entry.unstaged.is_some(),
             CommitGroup::Changes => plain && !entry.untracked(),
             CommitGroup::Untracked => !staging && plain && entry.untracked(),
+            CommitGroup::Custom(_) => false,
         }
     }
 }
@@ -270,12 +256,12 @@ pub(crate) struct CommitRows {
     members: Vec<usize>,
     /// 各组标题行的行号和组，按行的顺序。
     heads: Vec<(usize, CommitGroup)>,
-    /// 每个文件在各组里的行号，按 `Status::entries` 的下标排；所在的组或目录收起时为 `None`。
-    file_rows: Vec<[Option<usize>; CommitGroup::COUNT]>,
-    /// 每组的文件在 `members` 里的那一段（下标是 `CommitGroup as usize`）。
-    groups: [Range<usize>; CommitGroup::COUNT],
-    /// 列表里每个目录行的文件在 `members` 里的那一段：下标同上，键是相对仓库根目录的目录。
-    dirs: [HashMap<PathBuf, Range<usize>>; CommitGroup::COUNT],
+    /// 每个文件在各组里的行号，按 `Status::entries` 的下标排；所在的组或目录收起时不记录。
+    file_rows: Vec<Vec<(CommitGroup, usize)>>,
+    /// 每组的文件在 `members` 里的那一段，按组的显示顺序排列。
+    groups: Vec<(CommitGroup, Range<usize>)>,
+    /// 列表里每个目录行的文件在 `members` 里的那一段：键是 `(组, 相对仓库根目录的目录)`。
+    dirs: HashMap<(CommitGroup, PathBuf), Range<usize>>,
     /// 组、目录行的勾选框（见 [`CommitRows::members_state`]）：（勾选的版本，按那一段在
     /// `members` 里的位置记下的结果）。
     states: RefCell<MemberStates>,
@@ -289,9 +275,11 @@ impl CommitRows {
     /// 列表里的全部文件：（所在的组，`Status::entries` 的下标），按组的顺序、组内按列表中的
     /// 顺序；收起的组和目录里的文件也在内。两组都有内容的文件出现两次。
     pub(crate) fn files(&self) -> impl Iterator<Item = (CommitGroup, usize)> + '_ {
-        CommitGroup::ALL.into_iter().flat_map(move |group| {
-            let range = self.groups[group.index()].clone();
-            self.members[range].iter().map(move |&index| (group, index))
+        self.groups.iter().flat_map(move |(group, range)| {
+            let group = *group;
+            self.members[range.clone()]
+                .iter()
+                .map(move |&index| (group, index))
         })
     }
 
@@ -306,13 +294,16 @@ impl CommitRows {
 
     /// 组 `group` 里的文件（`Status::entries` 的下标）。
     pub fn group(&self, group: CommitGroup) -> &[usize] {
-        &self.members[self.groups[group.index()].clone()]
+        self.groups
+            .iter()
+            .find(|(g, _)| *g == group)
+            .map_or(&[], |(_, range)| &self.members[range.clone()])
     }
 
     /// 组 `group` 里目录 `dir`（相对仓库根目录）下面的文件；列表里没有这个目录行时为空。
     pub fn dir(&self, group: CommitGroup, dir: &Path) -> &[usize] {
-        self.dirs[group.index()]
-            .get(dir)
+        self.dirs
+            .get(&(group, dir.to_path_buf()))
             .map_or(&[], |r| &self.members[r.clone()])
     }
 
@@ -353,9 +344,9 @@ impl CommitRows {
         self.members.extend(files.iter().map(|&(index, _)| index));
         for &(index, _) in files {
             if self.file_rows.len() <= index {
-                self.file_rows.resize(index + 1, [None; CommitGroup::COUNT]);
+                self.file_rows.resize_with(index + 1, Vec::new);
             }
-            self.file_rows[index][group.index()] = Some(self.rows.len());
+            self.file_rows[index].push((group, self.rows.len()));
             self.rows.push(CommitRow::File { index, depth });
         }
     }
@@ -416,6 +407,8 @@ pub(crate) struct CommitShift {
 pub(crate) struct CommitMotion {
     /// 动画期间画的各行：展开时是展开以后的，收起时是收起之前的。
     pub rows: Rc<CommitRows>,
+    /// 开始动画时的 [`App::commit_rows_version`]：`rows` 引用当时仓库状态中的下标。
+    pub version: (u64, u64),
     /// 展开或收起的组、目录在 `rows` 里的下标。
     pub parent: usize,
     /// 露出或收回的行数。
@@ -541,6 +534,8 @@ pub enum CommitTarget {
     History(HistoryTarget),
     /// 储藏一组的标题：收起或展开。
     Stashes,
+    /// 删除储藏组中的全部条目。
+    StashDropAll,
     /// 第几条储藏（`GitState::stashes` 的下标）那一行：在预览标签里看它的改动。
     Stash(usize),
     /// 正在查看的储藏下面列出的一个文件（`PeekView::files` 的下标）：在预览标签里看它。
@@ -713,23 +708,24 @@ enum Outcome {
     Last(Option<LastCommit>, PathBuf),
     /// 撤销上一次提交完成：成功或失败的原因、撤销的提交、在哪个仓库里撤销的。
     Undone(Result<(), String>, LastCommit, PathBuf),
-    /// 回滚完成：回滚的文件数，或者失败的原因；在哪个仓库里回滚的。
-    RolledBack(Result<usize, String>, PathBuf),
+    /// 回滚完成：回滚的文件数，或者失败的原因；在哪个仓库里回滚的；其中只放弃了勾上的改动的
+    /// 文件，成功后取消勾选。
+    RolledBack(Result<usize, String>, PathBuf, Vec<PathBuf>),
     /// 取回了一条储藏或一个提交改动的文件：请求序号（`peek_request`）、提交号、名字。
     PeekFiles(u64, String, String, peek::PeekFiles),
     /// 写入暂存区的一步操作完成，或者失败的原因；在哪个仓库里进行的。
     Staged(Result<(), String>, PathBuf),
     /// 提交前检查完了新增的内容：其中 TODO、FIXME 的处数，在哪个仓库里检查的。
     TodoChecked(usize, PathBuf),
-    /// 提交前的格式化做完了：改动了几个文件、几个没能格式化，在哪个仓库里进行的。
-    Reformatted(usize, usize, PathBuf),
+    /// 提交前的修复和格式化做完了：改动了几个文件、几个没能整理，做了哪几步，在哪个仓库里进行的。
+    Reformatted(usize, usize, Vec<winc_editor::format::Task>, PathBuf),
     /// 写入其他仓库暂存区的一步操作完成，或者失败的原因。
     OtherStaged(Result<(), String>),
     /// 读到了文件在暂存区中的内容：仓库、文件、发出读取时暂存区的版本、内容（不是文本时为
     /// `None`）。
     IndexText(PathBuf, PathBuf, u64, Option<String>),
-    /// 生成提交信息的结果：生成的编号，以及生成的信息或失败的原因。
-    Generated(u64, Result<String, String>),
+    /// 生成的编号和结果。失败时带有原因，以及是否提示证书设置。
+    Generated(u64, Result<String, (String, bool)>),
     /// 提交历史读取完成。
     History(history::HistoryOutcome),
     /// 准备好了储藏或提交里一个文件的差异：请求序号、标签的标题，或者失败的原因。
@@ -808,6 +804,14 @@ pub(crate) struct CommitState {
     staging: bool,
     /// 勾选式下的勾选，提交时才写入暂存区。
     picks: picks::Checks,
+    /// 各仓库的自定义本地变更列表与持久化勾选状态（键为仓库根目录）。
+    pub(in crate::app::git) changelists: HashMap<PathBuf, winc_config::RepoChangelists>,
+    /// 各仓库上次状态中已见的已跟踪非冲突文件（相对路径），用于把新出现的改动自动归入活动列表。
+    seen_tracked: HashMap<PathBuf, HashSet<PathBuf>>,
+    /// 本次勾选式提交正在提交的路径列表，提交成功后据此清理对应记录而不影响其他未勾选列表。
+    committed_paths: Vec<PathBuf>,
+    /// 变更列表中正在拖动的文件（仅勾选式且存在自定义列表时启用）。
+    pub(crate) drag: Option<changelists::CommitDrag>,
     /// 勾选式下在其他仓库中勾上的文件：提交时连同当前仓库勾上的文件，各自提交到所在的仓库。
     /// 其他仓库的文件默认都不勾。
     other_checked: HashSet<PathBuf>,
@@ -864,8 +868,10 @@ pub(crate) struct CommitState {
     index_version: u64,
     /// 这次合并（拣选、还原）的提交信息草稿已经填进去过了：用户清空以后不再填。
     pub(super) prefilled: bool,
-    /// 收起的组（下标是 `CommitGroup as usize`）。
-    collapsed: [bool; CommitGroup::COUNT],
+    /// 当前仓库的提交信息模板（`commit.template`）。
+    template: compose::Template,
+    /// 收起的组。
+    collapsed: HashSet<CommitGroup>,
     /// 平铺显示（不按目录排成树）：每个文件一行，名字后面淡色写所在目录。默认平铺；用标题行的
     /// 切换按钮改成树形。
     flat: bool,
@@ -874,8 +880,8 @@ pub(crate) struct CommitState {
     /// 是否把只有一个子目录、没有文件的各级目录合成一行（「src/core」），跟随设置
     /// `compactFolders`。
     compact: bool,
-    /// 每一组里收起的目录（相对仓库根目录；下标是 `CommitGroup as usize`）。
-    collapsed_dirs: [HashSet<PathBuf>; CommitGroup::COUNT],
+    /// 每一组里收起的目录（相对仓库根目录）。
+    collapsed_dirs: HashMap<CommitGroup, HashSet<PathBuf>>,
     /// 收起、平铺的样子每变一次加 1。
     ///
     /// 这些字段只经下面的方法改，和 `GitState::generation` 一起作为排好的各行（`rows`）的
@@ -938,6 +944,8 @@ pub(crate) struct CommitState {
     pub(crate) peek_request: u64,
     /// 正在询问新增的 TODO 要不要仍然提交：这次提交在等回答。
     todo_asked: bool,
+    /// 这次提交暂存全部更改的进度。
+    stage_all: StageAll,
     /// 用模型生成提交信息的进度。
     pub(crate) generating: generate::Generating,
     /// 提交成功以后继续推送（「提交并推送」）。
@@ -955,17 +963,19 @@ pub(crate) struct CommitState {
 }
 
 impl CommitState {
-    /// 放弃「提交以后推送」：这次提交没有开始，或没有成功。
+    /// 放弃「提交以后推送」和暂存全部的进度：这次提交没有开始，或没有成功。
     ///
     /// 推送的意图只属于发起它的那一次提交；留到之后，下一次普通的提交会不经确认就推送。
     pub(super) fn drop_push_intent(&mut self) {
         self.push_after = false;
         self.sync_after = false;
+        self.stage_all = StageAll::Unasked;
     }
 
     /// 是否有一次提交在进行或在等待：后台正在提交或检查、在等暂存写完，或在等用户回答。
     pub(super) fn pending(&self) -> bool {
-        self.busy || self.commit_queued || self.todo_asked
+        let asking = self.todo_asked || self.stage_all == StageAll::Asking;
+        self.busy || self.commit_queued || asking
     }
 
     /// 是否这次提交成功以后继续推送；只有在真实仓库里提交的测试用到，这些测试只在 Unix 上编译。
@@ -1002,6 +1012,7 @@ impl CommitState {
     /// 清掉选中的文件和多选（换目录时）。
     pub(crate) fn clear_selection(&mut self) {
         self.selected = None;
+        self.other_selected = None;
         self.marked.clear();
         self.anchor = None;
         self.cursor = None;
@@ -1024,6 +1035,10 @@ impl Default for CommitState {
             drafts: HashMap::new(),
             staging: false,
             picks: picks::Checks::default(),
+            changelists: HashMap::new(),
+            seen_tracked: HashMap::new(),
+            committed_paths: Vec::new(),
+            drag: None,
             other_checked: HashSet::new(),
             other_skipped: HashMap::new(),
             other_heads: HashMap::new(),
@@ -1049,11 +1064,12 @@ impl Default for CommitState {
             index: HashMap::new(),
             index_version: 0,
             prefilled: false,
-            collapsed: [false; CommitGroup::COUNT],
+            template: compose::Template::default(),
+            collapsed: HashSet::new(),
             flat: true,
             sort: CommitSort::Path,
             compact: true,
-            collapsed_dirs: Default::default(),
+            collapsed_dirs: HashMap::new(),
             layout: 0,
             rows: RefCell::new(None),
             scroll: 0.0,
@@ -1081,6 +1097,7 @@ impl Default for CommitState {
             peek_preview: None,
             peek_request: 0,
             todo_asked: false,
+            stage_all: StageAll::default(),
             generating: Default::default(),
             push_after: false,
             sync_after: false,
@@ -1243,7 +1260,7 @@ impl App {
     /// 进到看不见的输入框。
     pub(in crate::app) fn settle_commit_focus(&mut self) {
         if self.focus == Focus::CommitMessage && !self.commit_compose_shown() {
-            self.focus = Focus::CommitList;
+            self.set_focus(Focus::CommitList);
         }
     }
 
@@ -1436,7 +1453,7 @@ impl App {
         }
         self.set_sidebar_view(crate::layout::SidebarView::Commit);
         self.git_refresh();
-        self.focus = self.commit_view_focus();
+        self.set_focus(self.commit_view_focus());
         self.request_redraw();
     }
 }

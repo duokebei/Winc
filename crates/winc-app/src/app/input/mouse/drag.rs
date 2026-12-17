@@ -2,6 +2,7 @@
 
 use super::*;
 
+use crate::app::PICKER_ROW;
 use crate::app::scroll::{ScrollTarget, set_scroll_line};
 
 impl App {
@@ -21,15 +22,63 @@ impl App {
 
     /// 处理鼠标移动到窗口坐标 (`x`, `y`)（逻辑像素）：更新悬停、指针样式和进行中的拖动。
     pub(in crate::app) fn on_mouse_move(&mut self, x: f32, y: f32) {
+        let moved = self.pointer.mouse != (x, y);
+        if self.drag_color_picker(x, y) {
+            self.pointer.mouse = (x, y);
+            return;
+        }
+        let prev_hover = self.pointer.hover;
+        self.follow_pointer(x, y);
+        if moved {
+            self.restart_blame_hover(prev_hover != self.pointer.hover);
+        }
+    }
+
+    /// [`Self::on_mouse_move`] 中更新悬停、指针样式和拖动的部分。
+    fn follow_pointer(&mut self, x: f32, y: f32) {
         if self.pointer.mouse != (x, y) {
             self.overlays.tooltip.lsp_dismissed = false;
         }
-        // 诊断卡片中的「快速修复」在指针进出时改变底色。
         let (old_x, old_y) = self.pointer.mouse;
-        if let Some(fix) = self.hits.lsp_diagnostic_card.and_then(|card| card.fix)
-            && fix.contains(old_x, old_y) != fix.contains(x, y)
+        // 追溯卡片中的「查看提交」同样如此。
+        if let Some(card) = self.hits.blame_card
+            && card.open.contains(old_x, old_y) != card.open.contains(x, y)
         {
             self.request_redraw();
+        }
+        // 诊断卡片的复制按钮随指针进出卡片显示、隐藏；它和「快速修复」在指针进出时改变底色。
+        if let Some(card) = self.hits.lsp_diagnostic_card {
+            let on = |rect: Option<cpui_render::Rect>, x, y| {
+                rect.is_some_and(|rect| rect.contains(x, y))
+            };
+            let part = |x, y| {
+                let inside = card.zone.contains(x, y);
+                (inside, on(card.copy, x, y), on(card.fix, x, y))
+            };
+            if part(old_x, old_y) != part(x, y) {
+                self.request_redraw();
+            }
+        }
+        // 完整引用弹窗的悬停行与复制按钮随指针变化重绘；指针位于弹窗内时不穿透到下方列表行。
+        if let Some(popover) = &self.git.log.refs_popover {
+            let hit_at = |px, py| {
+                popover
+                    .hits
+                    .iter()
+                    .find(|(r, _)| r.contains(px, py))
+                    .map(|(_, t)| *t)
+            };
+            let changed = hit_at(old_x, old_y) != hit_at(x, y);
+            let inside = popover.rect.contains(x, y);
+            if changed {
+                self.request_redraw();
+            }
+            if inside {
+                self.pointer.mouse = (x, y);
+                self.set_hover(Hover::None);
+                self.update_cursor_icon();
+                return;
+            }
         }
         self.pointer.mouse = (x, y);
         self.update_scrollbar_hover(x, y);
@@ -54,39 +103,58 @@ impl App {
             return;
         }
         // 对话框和设置浮层覆盖整个窗口：下方的按钮和文件树不响应悬停，只判断浮层内的各部分。
+        if self.overlays.plugin_input.is_some() {
+            self.hover_plugin_input(x, y);
+            if self.pointer.drag == Drag::Field
+                && let Some(field) = self.focused_field()
+            {
+                let pos = field.view.position_at_point(x, y);
+                field.set_caret(pos, true);
+                self.request_redraw();
+            }
+            return;
+        }
         if self.overlays.form_dialog.is_some() {
-            self.hover_form_dialog(x, y);
+            if self.picker_chooses_form_base() {
+                if let Drag::Scrollbar { bar, grab } = self.pointer.drag {
+                    self.drag_list_scrollbar(bar, y, grab);
+                }
+                self.set_hover(self.hover_at(x, y));
+                self.update_cursor_icon();
+                if self.pointer.drag == Drag::Field
+                    && let Some(field) = self.focused_field()
+                {
+                    let pos = field.view.position_at_point(x, y);
+                    field.set_caret(pos, true);
+                    self.request_redraw();
+                }
+            } else {
+                self.hover_form_dialog(x, y);
+            }
             return;
         }
         if self.settings.open {
             // 拖动滚动条时下方的设置项不高亮；滑块在拖动和悬停时加深颜色。
-            let dragging = match self.pointer.drag {
+            let hover = match self.pointer.drag {
                 Drag::Scrollbar {
-                    bar: Scrollbar::Settings,
+                    bar: bar @ (Scrollbar::Settings | Scrollbar::SettingsNav),
                     grab,
                 } => {
-                    self.drag_settings_scrollbar(y, grab);
-                    true
+                    self.drag_settings_scrollbar(bar, y, grab);
+                    Some(Hover::Scrollbar(bar))
                 }
                 Drag::SettingsCard { grab } => {
                     self.drag_settings_card(x, y, grab);
-                    true
+                    Some(Hover::None)
                 }
-                _ => false,
+                _ => None,
             };
-            let part = (!dragging).then(|| self.settings_part_at(x, y)).flatten();
-            if part != self.settings.hover {
-                self.settings.hover = part;
-                self.request_redraw();
-            }
-            let on_bar = dragging || part.is_none() && self.settings_scrollbar_at(x, y).is_some();
-            self.set_hover(if on_bar {
-                Hover::Scrollbar(Scrollbar::Settings)
+            if let Some(hover) = hover {
+                self.set_settings_pointer(None, hover);
+                self.update_cursor_icon();
             } else {
-                Hover::None
-            });
-
-            self.update_cursor_icon();
+                self.update_settings_pointer(x, y);
+            }
 
             if self.pointer.drag == Drag::Field
                 && let Some(field) = self.focused_field()
@@ -107,16 +175,20 @@ impl App {
         if self.panels.tree.drag.is_some() {
             self.drag_tree_item(x, y);
         }
+        if self.git.commit.drag.is_some() {
+            self.drag_commit_item(x, y);
+        }
         if self.tabs.drag.is_some() {
             self.drag_tab((x, y));
         }
         self.drag_terminal_tab(self.terminal.strip.along((x, y)));
 
-        let hover = self.hover_here(x, y);
-        self.set_hover(hover);
-        if self.terminal.link.is_some() || self.terminal_group_focused_at(x, y) {
+        // 终端链接先于悬停更新：悬停目标按鼠标下的链接决定。
+        if self.terminal.pointed.is_some() || self.terminal_group_focused_at(x, y) {
             self.update_terminal_link();
         }
+        let hover = self.hover_here(x, y);
+        self.set_hover(hover);
         self.update_text_link();
         self.update_cursor_icon();
 
@@ -130,6 +202,11 @@ impl App {
             Drag::TerminalSelect | Drag::TerminalMouse(_) => self.terminal_mouse_drag(x, y),
             Drag::None if self.terminal_group_focused_at(x, y) => self.terminal_mouse_hover(x, y),
             Drag::Select { by_word, origin } => self.drag_select(x, y, by_word, origin),
+            Drag::SelectSwitch {
+                origin,
+                units,
+                columns,
+            } => self.drag_select_switch(x, y, (origin, units), columns),
             Drag::SelectLine { line } => self.drag_select_line(x, y, line),
             Drag::Columns { anchor } => self.drag_columns(x, y, anchor),
             Drag::ColumnClick { origin, anchor } => {
@@ -155,18 +232,19 @@ impl App {
                 // 宽度拖到最小宽度的一半以下时收起侧栏，拖回该阈值以上时重新打开。
                 // 收起时宽度恢复为拖动前的值，之后用 `⌘B` 打开时仍为拖动前的宽度。
                 let width = start_width + x - start_x;
-                if width < MIN_PANEL_WIDTH / 2.0 {
+                let min = self.min_panel_width();
+                if width < min / 2.0 {
                     if self.panels.sidebar.visible {
                         self.panels.sidebar.width = start_width;
                         self.set_sidebar(false);
                         if self.focus_in_sidebar() {
-                            self.focus = Focus::Editor;
+                            self.set_focus(Focus::Editor);
                         }
                     }
                     return;
                 }
-                let max = (self.layout.window.w - 320.0).max(MIN_PANEL_WIDTH);
-                self.panels.sidebar.width = width.clamp(MIN_PANEL_WIDTH, max);
+                let max = (self.layout.window.w - 320.0).max(min);
+                self.panels.sidebar.width = width.clamp(min, max);
                 if self.panels.sidebar.visible {
                     self.relayout();
                     self.request_redraw();
@@ -175,6 +253,23 @@ impl App {
                 }
             }
             Drag::OutlineDivider { start, size } => self.drag_outline_divider(start, size, y),
+            Drag::CommitDrawerDivider {
+                drawer,
+                start,
+                size,
+            } => self.drag_commit_drawer(drawer, start, size, y),
+            Drag::AuxTab { tab, from, moving } => {
+                // 拖出一小段距离后才算拖动，点击标签不受影响。
+                let far = (x - from.0).abs().max((y - from.1).abs()) > 4.0;
+                if !moving && far {
+                    self.pointer.drag = Drag::AuxTab {
+                        tab,
+                        from,
+                        moving: true,
+                    };
+                }
+                self.request_redraw();
+            }
             Drag::GitPanelDivider { start, size } => self.drag_git_panel(size - (y - start)),
             Drag::TerminalDivider { dock, start, size } => {
                 // 向上（面板在右侧时向左）拖动使面板变大；按排版允许的范围限制后再记录，
@@ -218,7 +313,7 @@ impl App {
                 state.maximized = was;
                 state.grow = grow;
                 if snap && !was {
-                    self.focus_terminal_dock(dock);
+                    self.focus_maximized_dock(dock);
                 }
                 self.set_terminal_maximized(dock, snap);
                 self.relayout();
@@ -227,15 +322,21 @@ impl App {
             Drag::PaneDivider { index } => self.drag_pane_divider(index, (x, y)),
             Drag::TerminalSplit { index } => self.drag_terminal_split(index, (x, y)),
             Drag::TerminalGroupSplit { index } => self.drag_terminal_group_split(index, (x, y)),
-            Drag::SplitDivider {
-                start_x,
-                start_left,
-            } => {
-                // 比例按分栏前编辑区的总宽度计算，排版时再限制在两侧的最小宽度之间。
-                let total = self.layout.editor.w + self.layout.split.w + 1.0;
+            Drag::TerminalListEdge { group, start, size } => {
+                self.drag_terminal_list_edge(group, (start, size), x);
+            }
+            Drag::SplitDivider { start, first } => {
+                // 比例按分栏前编辑区的总宽度（上下分栏为总高度）计算，排版时再限制在两边的最小
+                // 尺寸之间。
+                let (l, vertical) = (&self.layout, self.split_position().vertical());
+                let (total, at) = if vertical {
+                    (l.editor.h + l.split.h + 1.0, y)
+                } else {
+                    (l.editor.w + l.split.w + 1.0, x)
+                };
                 if total > 0.0 {
-                    let left = start_left + (x - start_x);
-                    self.preview.split_share = Some((left / total).clamp(0.0, 1.0));
+                    let first = first + (at - start);
+                    self.preview.split_share = Some((first / total).clamp(0.0, 1.0));
                     self.relayout();
                     self.request_redraw();
                 }
@@ -244,6 +345,10 @@ impl App {
                 start_x,
                 start_width,
             } => self.drag_log_author_edge(x, (start_x, start_width)),
+            Drag::LogRefsColumn {
+                start_x,
+                start_width,
+            } => self.drag_log_refs_edge(x, (start_x, start_width)),
             Drag::LogDivider {
                 start_x,
                 start_width,
@@ -306,6 +411,14 @@ impl App {
 
                 self.request_redraw();
             }
+            Drag::Scrollbar {
+                bar: bar @ (Scrollbar::Picker | Scrollbar::SearchResults),
+                grab,
+            } => self.drag_list_scrollbar(bar, y, grab),
+            Drag::Scrollbar {
+                bar: Scrollbar::SearchPreview,
+                grab,
+            } => self.drag_search_preview_scrollbar(x, grab),
             Drag::Scrollbar {
                 bar: Scrollbar::Panel,
                 grab,
@@ -485,14 +598,14 @@ impl App {
             }
             // 设置浮层打开时已在前面的分支处理，不会执行到此处。
             Drag::Scrollbar {
-                bar: Scrollbar::Settings,
+                bar: Scrollbar::Settings | Scrollbar::SettingsNav,
                 ..
             } => {}
             Drag::Minimap { from, scroll } => self.drag_minimap(y, from, scroll),
             Drag::LogText => self.drag_log_text(x, y),
             Drag::Hex => self.drag_hex(x, y),
             Drag::MarkdownText => self.drag_markdown(x, y),
-            Drag::MarkdownBlock => self.drag_markdown_block(y),
+            Drag::MarkdownBlock => self.drag_markdown_block(x, y),
             Drag::ImageResize => self.drag_image_resize(x),
             Drag::TableCells => self.drag_table(x, y),
             Drag::Field => {
@@ -505,6 +618,100 @@ impl App {
             }
             // 设置卡片在上面设置浮层打开时的分支中拖动；浮层已关闭时不再处理。
             Drag::None | Drag::SettingsCard { .. } => {}
+        }
+    }
+
+    /// 拖动结果列表 `bar`（选择面板或「在文件中查找」）的滑块，选中项不变。
+    /// 更新指针下方的设置控件，以及其悬停提示和光标形状。
+    pub(in crate::app) fn update_settings_pointer(&mut self, x: f32, y: f32) {
+        if self.overlays.has_dialog() || self.modal_open() {
+            return;
+        }
+        // 独立设置窗口中，指针在自绘的窗口按钮上时悬停于按钮，不指向下方的设置控件。
+        if self.is_settings_window()
+            && let Some(control) = self.window_control_at(x, y)
+        {
+            self.set_settings_pointer(None, Hover::WindowControl(control));
+            self.set_settings_cursor(None);
+            return;
+        }
+        let part = self.settings_part_at(x, y);
+        let hover = match part {
+            None => self
+                .settings_scrollbar_at(x, y)
+                .map_or(Hover::None, |(bar, _)| Hover::Scrollbar(bar)),
+            _ => Hover::None,
+        };
+        self.set_settings_pointer(part, hover);
+        self.set_settings_cursor(part);
+    }
+
+    fn set_settings_pointer(&mut self, part: Option<SettingsPart>, hover: Hover) {
+        if part != self.settings.hover {
+            self.settings.hover = part;
+            self.request_redraw();
+        }
+        self.set_hover(hover);
+    }
+
+    fn drag_list_scrollbar(&mut self, bar: Scrollbar, y: f32, grab: f32) {
+        let Some((list, _, content)) = self.list_extent(bar) else {
+            return;
+        };
+        let Some(thumb) = scrollbar_thumb(list, 0.0, content) else {
+            return;
+        };
+        let scroll = scroll_for_thumb(list.y, list.h, thumb.h, y, grab, content - list.h);
+        match bar {
+            // 位置浮窗只显示完整的行（见 `step_places`）。
+            Scrollbar::Picker if self.overlays.picker.places.is_some() => {
+                self.overlays.picker.scroll = (scroll / PICKER_ROW).round() * PICKER_ROW;
+            }
+            Scrollbar::Picker => self.overlays.picker.scroll = scroll,
+            _ => self.search_dialog.scroll = scroll,
+        }
+        self.request_redraw();
+    }
+
+    /// 处理无修饰键的单击拖选：`⇧⌥` 按下时从按下处框选一列，松开时回到从按下处开始的普通选区。
+    ///
+    /// `press` 是按下处的字符偏移和（行，显示列），`columns` 为当前是否处于列选择。
+    fn drag_select_switch(
+        &mut self,
+        x: f32,
+        y: f32,
+        press: (usize, (usize, usize)),
+        columns: bool,
+    ) {
+        let (origin, units) = press;
+        let held = self.pointer.modifiers.shift_key() && self.pointer.modifiers.alt_key();
+        if held != columns {
+            self.pointer.drag = Drag::SelectSwitch {
+                origin,
+                units,
+                columns: held,
+            };
+            if let Some(doc) = self.editor.active_mut() {
+                if held {
+                    doc.record_cursors();
+                } else {
+                    // 去掉列选择产生的其余光标，只留下主选区。
+                    doc.set_selections(vec![doc.selection], 0);
+                }
+            }
+        }
+        if held {
+            self.drag_columns(x, y, units);
+        } else {
+            self.drag_select(x, y, false, (origin, origin));
+        }
+    }
+
+    /// 修饰键变化时，无修饰键的单击拖选按新的修饰键状态在普通选区与列选择之间切换。
+    pub(in crate::app) fn text_drag_modifiers_changed(&mut self) {
+        if matches!(self.pointer.drag, Drag::SelectSwitch { .. }) {
+            let (x, y) = self.pointer.mouse;
+            self.on_mouse_move(x, y);
         }
     }
 
@@ -546,19 +753,32 @@ impl App {
     /// 停在边缘外不动时仍逐帧滚动（[`App::drag_autoscrolling`]），滚动速度也不受鼠标晃动快慢影响。
     pub(in crate::app) fn scroll_while_dragging(&mut self, x: Option<f32>, y: f32) -> bool {
         let t = self.layout.text;
-        let outside = if y < t.y {
-            y - t.y
-        } else if y > t.bottom() {
-            y - t.bottom()
+        let right = self.text_hscroll_track().right();
+        let rect = cpui_render::Rect::new(t.x, t.y, (right - t.x).max(0.0), t.h);
+        self.scroll_outside_rect(rect, x, y)
+    }
+
+    /// 拖选时鼠标位于区域 `rect` 边缘之外，按超出的距离滚动；返回鼠标是否在边缘之外。
+    ///
+    /// `x` 为 `None` 时只按上下边缘滚动（例如拖选整行）。
+    pub(in crate::app) fn scroll_outside_rect(
+        &mut self,
+        rect: cpui_render::Rect,
+        x: Option<f32>,
+        y: f32,
+    ) -> bool {
+        let outside = if y < rect.y {
+            y - rect.y
+        } else if y > rect.bottom() {
+            y - rect.bottom()
         } else {
             0.0
         };
-        let right = self.text_hscroll_track().right();
         let outside_x = x.map_or(0.0, |x| {
-            if x < t.x {
-                x - t.x
-            } else if x > right {
-                x - right
+            if x < rect.x {
+                x - rect.x
+            } else if x > rect.right() {
+                x - rect.right()
             } else {
                 0.0
             }
@@ -624,6 +844,9 @@ impl App {
     pub(in crate::app) fn drag_autoscrolling(&self) -> bool {
         if self.pointer.drag == Drag::MarkdownBlock {
             return self.markdown_drag_autoscrolling();
+        }
+        if self.diff_drag_autoscrolling() {
+            return true;
         }
         if self.pointer.drag == Drag::TerminalSelect {
             let view = self.terminal_view();

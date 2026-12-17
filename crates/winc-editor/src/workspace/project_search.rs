@@ -194,10 +194,10 @@ impl ProjectSearch {
     /// 附带当前内容；`untitled` 是未命名的文档，按内存中的内容搜索。
     ///
     /// 有路径的文件按「包含」「排除」过滤（[`Filter::admits`]），不看是否被忽略；未命名的文档
-    /// 没有路径，只在「包含」为空时搜索。
+    /// 没有路径，只在「包含」为空时搜索。没有打开目录时 `root` 为 `None`，结果都以完整路径显示。
     pub fn start_in_open(
         &mut self,
-        root: &Path,
+        root: Option<&Path>,
         query: &Query,
         files: Vec<(PathBuf, Option<Rope>)>,
         untitled: Vec<Untitled>,
@@ -208,6 +208,7 @@ impl ProjectSearch {
             .collect();
         let paths = files.into_iter().map(|(path, _)| path).collect();
         let mode = Mode::Open(paths, untitled);
+        let root = root.unwrap_or(Path::new(""));
         self.begin(root, query, dirty, Arc::new(wake), mode);
     }
 
@@ -365,7 +366,7 @@ impl ProjectSearch {
         }
 
         if done && let Some(job) = self.job.take() {
-            self.truncated = job.run.budget.truncated();
+            self.truncated |= job.run.budget.truncated();
             self.remote_failed = job.run.remote_failed.load(Relaxed);
             self.version += 1;
             changed = true;
@@ -465,10 +466,13 @@ impl ProjectSearch {
         }
         let budget = Budget::new(MAX_RESULTS);
         let mut searcher = Searcher::new(matcher, &budget);
-        let found = match rope {
+        let mut found = match rope {
             Some(rope) => searcher.text(rope).map(|matches| (matches, false)),
             None => searcher.file(path),
         };
+        if let Some((matches, _)) = &mut found {
+            self.truncated |= budget.take(matches).is_break();
+        }
         // 未命名文档的键不是路径，换算不出相对路径：沿用原来的名字。
         let named = (untitled_id(path).is_some())
             .then(|| self.results.iter().find(|f| f.path == path))

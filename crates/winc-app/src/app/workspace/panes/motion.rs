@@ -21,7 +21,14 @@ impl PaneMotion {
 
 impl App {
     /// 窗格增减之前调用：动态效果开着时把现在的画面画一遍，存下编辑区卡片，开始过渡。
+    ///
+    /// 窗口不可见或需要等帧回调时（见 [`App::waits_for_callback`]）不画：同步绘制会绕过
+    /// `RedrawRequested` 直接提交一帧，在 Wayland 上可能等合成器释放缓冲而卡住界面线程；
+    /// 此时跳过过渡，直接按新布局重绘。
     pub(in crate::app) fn capture_panes(&mut self) {
+        if self.unseen() || self.waits_for_callback() {
+            return;
+        }
         let Some(clock) = self.pane_clock() else {
             return;
         };
@@ -58,15 +65,5 @@ impl App {
             return Some(Clock::new(SIDEBAR_ANIMATION));
         }
         self.clock(SIDEBAR_ANIMATION)
-    }
-}
-
-#[cfg(test)]
-impl App {
-    /// 把正在进行的窗格过渡停在开始后 `at` 的位置（截图用）。
-    pub(crate) fn freeze_pane_motion(&mut self, at: std::time::Duration) {
-        if let Some(motion) = &mut self.panes.motion {
-            motion.clock = Clock::frozen(at, SIDEBAR_ANIMATION);
-        }
     }
 }

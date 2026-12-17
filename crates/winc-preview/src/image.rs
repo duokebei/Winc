@@ -13,6 +13,8 @@ use std::thread;
 
 use crate::svg::Drawing;
 
+mod animation;
+pub use animation::Gif;
 #[cfg(target_os = "macos")]
 mod imageio;
 
@@ -28,6 +30,53 @@ const FULL: u32 = u32::MAX;
 pub(crate) const PIXELS_MAX: u64 = 100_000_000;
 /// 允许读取的图片文件大小上限（字节，256 MiB），超过时拒绝读取。
 pub(crate) const FILE_MAX: u64 = 256 << 20;
+/// 允许解码的 `data:image/...` 内联图片最大字节数（20 MiB）。
+const DATA_URL_MAX: usize = 20 << 20;
+
+/// 返回 `url` 是否为语法有效的 `data:image/...` 内联图片地址（不区分大小写）。
+pub fn is_data_url(url: &str) -> bool {
+    parse_data_url_meta(url).is_some()
+}
+
+/// 解码 `data:image/...` 内联图片，返回 `(是否为 SVG, 原始字节)`；格式不合法或超过 20 MiB
+/// 时返回 `None`。
+pub fn decode_data_url(url: &str) -> Option<(bool, Vec<u8>)> {
+    let (is_svg, is_base64, payload) = parse_data_url_meta(url)?;
+    let max_encoded = if is_base64 {
+        DATA_URL_MAX * 2
+    } else {
+        DATA_URL_MAX * 3
+    };
+    if payload.len() > max_encoded {
+        return None;
+    }
+    let bytes = if is_base64 {
+        crate::svg::syntax::base64(payload)?
+    } else {
+        crate::svg::syntax::percent_decode(payload)
+    };
+    (bytes.len() <= DATA_URL_MAX && !bytes.is_empty()).then_some((is_svg, bytes))
+}
+
+/// 解析 `data:image/...` 的头部与负载，返回 `(是否为 image/svg+xml, 是否 base64, 负载切片)`。
+fn parse_data_url_meta(url: &str) -> Option<(bool, bool, &str)> {
+    let rest = url
+        .get(..5)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("data:"))
+        .and_then(|_| url.get(5..))?;
+    let (meta, payload) = rest.split_once(',')?;
+    let mut parts = meta.split(';');
+    let media = parts.next()?.trim();
+    if !media
+        .get(..6)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("image/"))
+    {
+        return None;
+    }
+    let is_svg = media.eq_ignore_ascii_case("image/svg+xml");
+    let is_base64 = parts.any(|p| p.trim().eq_ignore_ascii_case("base64"));
+    Some((is_svg, is_base64, payload))
+}
 /// 缩放时启用多线程的像素数下限（像素）。
 ///
 /// 源图与目标图像素数的较大者达到该值时，才把缩放分给多个线程；取自调参，避免小图承担线程开销。
@@ -42,6 +91,116 @@ pub struct Pixels {
     pub height: u32,
     /// 像素数据，每 4 字节一个像素，按 R、G、B、A 排列，不预乘。
     pub rgba: Vec<u8>,
+}
+
+impl Pixels {
+    /// 坐标处的像素，返回预乘不透明度的 RGBA，分量范围为 0..=255；越界时取最近的边缘。
+    pub(crate) fn texel(&self, x: isize, y: isize) -> [f32; 4] {
+        let x = x.clamp(0, self.width as isize - 1) as usize;
+        let y = y.clamp(0, self.height as isize - 1) as usize;
+        premultiply(&self.rgba.as_chunks::<4>().0[y * self.width as usize + x])
+    }
+
+    /// 按双线性插值取预乘的颜色。坐标相对图片左上角，第一个像素的中心为 (0.5, 0.5)。
+    pub(crate) fn bilinear(&self, u: f32, v: f32) -> [f32; 4] {
+        bilinear(|x, y| self.texel(x, y), u, v)
+    }
+
+    /// 按双线性插值把位图缩放到 `size`（宽、高），只生成其中从 (x0, y0) 起、宽高为
+    /// (width, height) 的部分，与整张缩放后对应位置的像素相同。颜色按不透明度加权，全透明的像素
+    /// 中存储的颜色不渗入边缘。
+    pub fn bilinear_region(&self, size: (u32, u32), [x0, y0, width, height]: [u32; 4]) -> Pixels {
+        let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
+        if width == 0 || height == 0 {
+            return Pixels {
+                width,
+                height,
+                rgba,
+            };
+        }
+        let (sx, sy) = (
+            self.width as f32 / size.0 as f32,
+            self.height as f32 / size.1 as f32,
+        );
+        let at = |to: u32, scale: f32| (to as f32 + 0.5) * scale;
+        // 目标像素左上方的原像素：插值取它和右边、下边、右下的共四个。
+        let before = |c: f32| (c - 0.5).floor() as isize;
+        let clamped = |c: isize, size: u32| c.clamp(0, size as isize - 1);
+        let left = clamped(before(at(x0, sx)), self.width);
+        let right = clamped(before(at(x0 + width - 1, sx)) + 1, self.width);
+        let source = self.rgba.as_chunks::<4>().0;
+        let stride = self.width as usize;
+        // 只留相邻两行用到的部分，各预乘一次：放大时每个原像素要被相邻的多个目标像素读取，
+        // 而整片预乘后的副本是原图的 4 倍大。
+        let premultiplied = |row: isize, out: &mut Vec<[f32; 4]>| {
+            let start = row as usize * stride;
+            let span = &source[start + left as usize..=start + right as usize];
+            out.clear();
+            out.extend(span.iter().map(premultiply));
+        };
+        let columns = (right - left + 1) as usize;
+        let mut upper = (-1, Vec::with_capacity(columns));
+        let mut lower = (-1, Vec::with_capacity(columns));
+        for y in y0..y0 + height {
+            let v = at(y, sy);
+            let row = before(v);
+            let (above, below) = (clamped(row, self.height), clamped(row + 1, self.height));
+            if upper.0 != above {
+                if lower.0 == above {
+                    std::mem::swap(&mut upper, &mut lower);
+                } else {
+                    premultiplied(above, &mut upper.1);
+                    upper.0 = above;
+                }
+            }
+            if lower.0 != below {
+                premultiplied(below, &mut lower.1);
+                lower.0 = below;
+            }
+            let texel = |x: isize, y: isize| {
+                let x = (x.clamp(left, right) - left) as usize;
+                if y == row { upper.1[x] } else { lower.1[x] }
+            };
+            for x in x0..x0 + width {
+                let [r, g, b, a] = bilinear(texel, at(x, sx), v);
+                let unmul = if a > 0.0 { 255.0 / a } else { 0.0 };
+                let channel = |c: f32| (c * unmul).round() as u8;
+                rgba.extend_from_slice(&[channel(r), channel(g), channel(b), a.round() as u8]);
+            }
+        }
+        Pixels {
+            width,
+            height,
+            rgba,
+        }
+    }
+}
+
+/// 一个像素（非预乘的 RGBA）预乘不透明度后的分量，范围为 0..=255。
+fn premultiply(p: &[u8; 4]) -> [f32; 4] {
+    let alpha = f32::from(p[3]) / 255.0;
+    [
+        f32::from(p[0]) * alpha,
+        f32::from(p[1]) * alpha,
+        f32::from(p[2]) * alpha,
+        f32::from(p[3]),
+    ]
+}
+
+/// 在 (`u`, `v`) 处按双线性插值，`texel` 返回整数坐标处的预乘颜色。坐标相对图片左上角，第一个
+/// 像素的中心为 (0.5, 0.5)。
+fn bilinear(texel: impl Fn(isize, isize) -> [f32; 4], u: f32, v: f32) -> [f32; 4] {
+    let (u, v) = (u - 0.5, v - 0.5);
+    let (x, y) = (u.floor(), v.floor());
+    let (fx, fy) = (u - x, v - y);
+    let (x, y) = (x as isize, y as isize);
+    let (tl, tr) = (texel(x, y), texel(x + 1, y));
+    let (bl, br) = (texel(x, y + 1), texel(x + 1, y + 1));
+    std::array::from_fn(|i| {
+        let top = tl[i] + (tr[i] - tl[i]) * fx;
+        let bottom = bl[i] + (br[i] - bl[i]) * fx;
+        top + (bottom - top) * fy
+    })
 }
 
 /// 图片内容：位图像素，或 SVG 图形（按显示大小现场绘制，任意缩放都保持清晰）。
@@ -127,7 +286,37 @@ fn format_of(path: &Path) -> Option<&'static str> {
 /// 格式不支持、文件无法读取、不是普通文件、超过 `FILE_MAX`（256 MiB）或解码失败时返回原因。
 pub fn load(path: &Path) -> Result<Picture, String> {
     let (format, bytes, file_size) = read(path)?;
-    let (pixels, (width, height)) = decode(format, &bytes, KEEP_MAX)
+    file_picture(path, format, &bytes, file_size)
+}
+
+/// 读取图片标签的首帧，多帧 GIF 在开始播放时再从原路径读取。
+///
+/// # Errors
+///
+/// 文件读取或首帧解码失败时返回与 [`load`] 相同的错误。
+pub fn load_tab(path: &Path) -> Result<(Picture, Option<Gif>), String> {
+    let (format, bytes, file_size) = read(path)?;
+    let picture = file_picture(path, format, &bytes, file_size)?;
+    let gif = if format == "GIF" && animation::animated(&bytes) {
+        Some(Gif::new(path, &picture))
+    } else {
+        None
+    };
+    Ok((picture, gif))
+}
+
+/// 解码磁盘图片并记录原图尺寸和像素密度。
+///
+/// # Errors
+///
+/// 图片无法解码时返回错误说明。
+fn file_picture(
+    path: &Path,
+    format: &'static str,
+    bytes: &[u8],
+    file_size: u64,
+) -> Result<Picture, String> {
+    let (pixels, (width, height)) = decode(format, bytes, KEEP_MAX)
         .map_err(|e| winc_i18n::t!("preview-image-decode-failed", error = e.to_string()))?;
     // 在缩小后的像素上检查透明度，需要检查的像素少得多。
     let transparent = format != "JPEG" && pixels.rgba.as_chunks::<4>().0.iter().any(|p| p[3] < 255);
@@ -138,7 +327,7 @@ pub fn load(path: &Path) -> Result<Picture, String> {
         file_size,
         source: Source::Raster(pixels),
         transparent,
-        density: density(Some(path), &bytes),
+        density: density(Some(path), bytes),
     })
 }
 
@@ -242,6 +431,16 @@ pub fn load_bytes(bytes: &[u8]) -> Result<Picture, String> {
 pub fn decode_bytes(bytes: &[u8]) -> Result<Pixels, String> {
     let format = sniff(bytes).ok_or(winc_i18n::t!("preview-image-format-unknown"))?;
     decode(format, bytes, KEEP_MAX).map(|(pixels, _)| pixels)
+}
+
+/// 解压 zlib 流，输出字节数不超过 `limit`。
+///
+/// # Errors
+///
+/// 数据损坏或解压结果超过 `limit` 时返回错误。
+pub fn inflate_zlib(bytes: &[u8], limit: usize) -> Result<Vec<u8>, String> {
+    miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(bytes, limit)
+        .map_err(|e| format!("zlib: {e:?}"))
 }
 
 /// 解码一张图，长边缩到不超过 `max`（像素，[`KEEP_MAX`] 或 [`FULL`]）；返回缩小后的图和原图的
@@ -1063,13 +1262,23 @@ fn average([r, g, b, a]: [u64; 4], n: u64) -> [u8; 4] {
     [channel(r), channel(g), channel(b), (a / n) as u8]
 }
 
-/// 把文件大小格式化为「245 KB」「1.4 MB」这样的文字（1 KB = 1024 字节）。
+/// 把文件大小格式化为「245 KB」「1.4 MB」「2.1 GB」这样的文字（1 KB = 1024 字节）：不足 1 KB
+/// 写字节数，KB 取整，更大的取一位小数。
 pub fn size_label(bytes: u64) -> String {
-    match bytes {
-        b if b < 1024 => format!("{b} B"),
-        b if b < 1 << 20 => format!("{} KB", (b + 512) >> 10),
-        b => format!("{:.1} MB", b as f64 / f64::from(1 << 20)),
+    const UNITS: [&str; 3] = ["MB", "GB", "TB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
     }
+    if bytes < 1 << 20 {
+        return format!("{} KB", (bytes + 512) >> 10);
+    }
+    let mut size = bytes as f64 / f64::from(1 << 20);
+    let mut unit = 0;
+    while size >= 1024.0 && unit + 1 < UNITS.len() {
+        size /= 1024.0;
+        unit += 1;
+    }
+    format!("{size:.1} {}", UNITS[unit])
 }
 
 #[cfg(test)]

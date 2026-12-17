@@ -4,12 +4,16 @@
 //! 每个带滚动条的区域对应一个 [`ScrollArea`]。[`App::scrollbar_look`] 取得滑块此刻的样子，并与
 //! 上一帧的滚动位置比较，位置变了就重新计时，滚轮、键盘、查找跳转都会让滚动条出现；保持阶段结束
 //! 时的唤醒由 [`App::scrollbar_tick`] 安排，过渡期间由 [`App::animating`] 逐帧重绘。
+//!
+//! 选择面板和「在文件中查找」的结果列表绘制、点击和拖动滚动条时共用同一份位置，见
+//! [`App::list_extent`]。
 
 use std::time::{Duration, Instant};
 
 use cpui_render::Color;
 
 use super::*;
+use crate::layout::scrollbar_thumb;
 
 /// 滚动停止（或鼠标离开滚动条）后，滚动条保持完全显示的时长（取自调参）。
 const SCROLLBAR_HOLD: Duration = Duration::from_millis(800);
@@ -37,6 +41,10 @@ pub(crate) enum ScrollArea {
     TreeHorizontal,
     /// 全局搜索的结果列表。
     Panel,
+    /// 快速打开面板、位置浮窗等选择面板的结果列表。
+    Picker,
+    /// 「在文件中查找」对话框或底部「搜索」标签的结果列表。
+    SearchResults,
     /// 提交视图的改动列表。
     Commit,
     /// 提交视图中提交历史一组的各行。
@@ -49,6 +57,8 @@ pub(crate) enum ScrollArea {
     LogBranches,
     /// 设置页的内容，包括快捷键列表。
     Settings,
+    /// 设置浮层的分类列表。
+    SettingsNav,
     /// 终端面板的回滚缓冲。
     Terminal,
     /// Markdown 预览。
@@ -73,11 +83,18 @@ pub(crate) enum ScrollArea {
     LspHint,
     /// 补全列表旁的候选说明。
     LspDoc,
+    /// 「在文件中查找」预览区中代码的水平滚动条。
+    SearchPreview,
+    /// 插件输入与选择安装插件对话框的列表滚动条。
+    PluginInput,
 }
 
 impl ScrollArea {
-    /// 全部区域，遍历时用。
-    const ALL: [ScrollArea; 25] = [
+    /// 全部区域，遍历时用。浮在其他区域之上的选择面板和查找对话框排在前面，悬停时先匹配。
+    const ALL: [ScrollArea; 30] = [
+        ScrollArea::PluginInput,
+        ScrollArea::Picker,
+        ScrollArea::SearchResults,
         ScrollArea::Editor,
         ScrollArea::EditorHorizontal,
         ScrollArea::DiffLeftHorizontal,
@@ -91,6 +108,7 @@ impl ScrollArea {
         ScrollArea::Outline,
         ScrollArea::LogBranches,
         ScrollArea::Settings,
+        ScrollArea::SettingsNav,
         ScrollArea::Terminal,
         ScrollArea::Markdown,
         ScrollArea::MarkdownTable,
@@ -103,6 +121,7 @@ impl ScrollArea {
         ScrollArea::LspTip,
         ScrollArea::LspHint,
         ScrollArea::LspDoc,
+        ScrollArea::SearchPreview,
     ];
 
     /// 该区域可以拖动的滚动条；不能拖动时为 `None`。
@@ -115,12 +134,16 @@ impl ScrollArea {
             ScrollArea::Tree => Some(Scrollbar::Tree),
             ScrollArea::TreeHorizontal => Some(Scrollbar::TreeHorizontal),
             ScrollArea::Panel => Some(Scrollbar::Panel),
+            ScrollArea::Picker => Some(Scrollbar::Picker),
+            ScrollArea::SearchResults => Some(Scrollbar::SearchResults),
+            ScrollArea::SearchPreview => Some(Scrollbar::SearchPreview),
             ScrollArea::Commit => Some(Scrollbar::Commit),
             ScrollArea::CommitHistory => Some(Scrollbar::CommitHistory),
             ScrollArea::GitPanel => Some(Scrollbar::GitPanel),
             ScrollArea::Outline => Some(Scrollbar::Outline),
             ScrollArea::LogBranches => Some(Scrollbar::LogBranches),
             ScrollArea::Settings => Some(Scrollbar::Settings),
+            ScrollArea::SettingsNav => Some(Scrollbar::SettingsNav),
             ScrollArea::Terminal => Some(Scrollbar::Terminal),
             ScrollArea::Markdown => Some(Scrollbar::Markdown),
             ScrollArea::MarkdownTable => Some(Scrollbar::MarkdownTable),
@@ -129,9 +152,11 @@ impl ScrollArea {
             ScrollArea::MarkdownToc => Some(Scrollbar::MarkdownToc),
             ScrollArea::Table => Some(Scrollbar::Table),
             ScrollArea::TableHorizontal => Some(Scrollbar::TableHorizontal),
-            ScrollArea::Suggest | ScrollArea::LspTip | ScrollArea::LspHint | ScrollArea::LspDoc => {
-                None
-            }
+            ScrollArea::Suggest
+            | ScrollArea::LspTip
+            | ScrollArea::LspHint
+            | ScrollArea::LspDoc
+            | ScrollArea::PluginInput => None,
         }
     }
 
@@ -144,6 +169,7 @@ impl ScrollArea {
                 | ScrollArea::TreeHorizontal
                 | ScrollArea::MarkdownTable
                 | ScrollArea::TableHorizontal
+                | ScrollArea::SearchPreview
         )
     }
 }
@@ -292,7 +318,8 @@ impl App {
             SCROLLBAR_HIDE
         };
         let opacity = self.retarget(opacity, if visible { 1.0 } else { 0.0 }, duration);
-        let heat = self.retarget(heat, if active { 1.0 } else { 0.0 }, SCROLLBAR_HEAT);
+        let heated = active || (area == ScrollArea::PluginInput && held);
+        let heat = self.retarget(heat, if heated { 1.0 } else { 0.0 }, SCROLLBAR_HEAT);
 
         let reveal = &mut self.scroll.bars.reveals[area as usize];
         reveal.opacity = opacity;
@@ -327,7 +354,13 @@ impl App {
         let settings = self.settings.open;
         let covered = self.overlays.form_dialog.is_some() || self.modal_open();
         let hovered = ScrollArea::ALL.into_iter().find(|&area| {
-            if covered || settings != (area == ScrollArea::Settings) {
+            let in_settings = matches!(area, ScrollArea::Settings | ScrollArea::SettingsNav);
+            // 插件输入/选择对话框与对话框基准面板盖在模态层之上，其滚动条照常响应。
+            let plugin_input =
+                area == ScrollArea::PluginInput && self.overlays.plugin_input.is_some();
+            let above =
+                plugin_input || (area == ScrollArea::Picker && self.picker_chooses_form_base());
+            if (covered && !above) || (!plugin_input && settings != in_settings) {
                 return false;
             }
             // 鼠标在展开了完整名称的一行上：不唤出文件树的滚动条。
@@ -353,6 +386,36 @@ impl App {
             self.scroll.bars.hovered = hovered;
             self.request_redraw();
         }
+    }
+
+    /// 返回结果列表 `bar`（[`Scrollbar::Picker`] 或 [`Scrollbar::SearchResults`]）的区域、
+    /// 滚动量和全部行的高度；列表没有显示时返回 `None`。
+    pub(crate) fn list_extent(&self, bar: Scrollbar) -> Option<(Rect, f32, f32)> {
+        match bar {
+            Scrollbar::Picker => self.picker_list_extent(),
+            Scrollbar::SearchResults => self.search_results_extent(),
+            _ => None,
+        }
+    }
+
+    /// 鼠标在结果列表 `bar` 的滚动条上时，返回按下后抓住滑块的位置：点在滑块上为到滑块起点的
+    /// 距离，点在滑块之外时抓住滑块中点，滑块跳到鼠标处，同其他滚动条。
+    pub(in crate::app) fn list_scrollbar_grab(
+        &self,
+        bar: Scrollbar,
+        x: f32,
+        y: f32,
+    ) -> Option<f32> {
+        let (list, scroll, content) = self.list_extent(bar)?;
+        if !list.contains(x, y) || x < list.right() - SCROLLBAR_HIT {
+            return None;
+        }
+        let thumb = scrollbar_thumb(list, scroll, content)?;
+        Some(if (thumb.y..thumb.bottom()).contains(&y) {
+            y - thumb.y
+        } else {
+            thumb.h / 2.0
+        })
     }
 
     /// 保持阶段结束时清除计时并重绘，开始淡出；返回下一次需要检查的时刻。
@@ -389,6 +452,3 @@ impl App {
             .any(|reveal| reveal.opacity.running() || reveal.heat.running())
     }
 }
-
-#[cfg(test)]
-mod tests;

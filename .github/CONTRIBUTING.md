@@ -9,9 +9,9 @@ request needs before it can be merged.
 - Every pull request resolves an issue. If there is none yet, open one first; for a larger change,
   such as a new feature, a new module, or a change to the rendering pipeline, discuss it there
   before writing code.
-- Report security problems privately as described in [SECURITY.md](SECURITY.md), not in a public
+- Report security problems privately as described in [SECURITY.md](https://github.com/DEEIX-AI/Winc/blob/HEAD/.github/SECURITY.md), not in a public
   issue.
-- Read and sign the [Contributor License Agreement](CLA.md). On your first pull request, a bot asks
+- Read and sign the [Contributor License Agreement](https://github.com/DEEIX-AI/Winc/blob/HEAD/.github/CLA.md). On your first pull request, a bot asks
   you to sign it by commenting on the pull request.
 
 ## Issues
@@ -50,7 +50,7 @@ clippy.
 
 ```bash
 cargo run --release                 # build and run
-cargo xtask test                    # test the crates changed since HEAD
+cargo xtask test                    # test the crates changed since HEAD on macOS and Linux
 ```
 
 ## Before Opening a Pull Request
@@ -62,8 +62,14 @@ must pass without warnings:
 ```bash
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo xtask test --all
+cargo xtask test --all              # macOS and Linux
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+```
+
+On Windows, run the workspace tests with the command used by CI.
+
+```powershell
+cargo test --workspace --locked --no-fail-fast
 ```
 
 If your change can affect startup time, memory use, or scrolling, also run `cargo xtask bench` and
@@ -74,14 +80,28 @@ include the results in the pull request.
 - Keep each pull request focused on one change. Do not mix in unrelated refactoring or formatting.
 - Run `cargo fmt` before committing. `rustfmt.toml` holds the settings, and CI rejects code that
   is not formatted.
-- Add tests for fixed bugs and new behavior. Visual changes use the snapshot tests in `winc-app`.
+- Add tests for fixed bugs and new behavior. Tests check behavior, not appearance: show visual
+  changes with before and after screenshots in the pull request rather than tests for colors,
+  animations, or layout details. A test counts as low value if any one of these three is true —
+  leave it out of the pull request:
+  - **Unlikely to regress.** The behavior it checks almost never breaks.
+  - **Harmless on failure.** If it did fail, nothing serious would go wrong.
+  - **Slow.** It noticeably slows down the test suite.
+
+  Rules that go with this:
+  - **Keep these:** tests that guard against data loss, writing to the wrong target, or state
+    corruption.
+  - **How many:** one or two focused tests per feature at most. Zero is fine.
+  - **Expectations:** never write wrong behavior into a test as the expected result.
+  - **Cleanup:** delete throwaway tests before committing. Remove tests that a change makes
+    obsolete. Ask before deleting or weakening a test that still applies.
 - Follow the structure of the surrounding code: put logic in the crate that owns it (see the crate
-  table in the [README](../README.md)), and keep platform-specific code behind the existing platform
+  table in the [README](https://github.com/DEEIX-AI/Winc/blob/HEAD/README.md)), and keep platform-specific code behind the existing platform
   modules.
 - Avoid new dependencies unless they are clearly needed. winc keeps its binary small and its startup
   fast, so every dependency is weighed against that.
-- Interface strings live in the Fluent bundles of `winc-i18n`. Add new strings in both English
-  (`en-US`) and Simplified Chinese (`zh-CN`).
+- Interface strings live in the Fluent bundles of `winc-i18n`. Add new strings in English
+  (`en-US`), Simplified Chinese (`zh-CN`) and Traditional Chinese (`zh-Hant`).
 - Write comments in a formal, neutral style, wrapped at 100 columns. Describe what the code does and
   why, not how it changed over time.
 
@@ -138,5 +158,5 @@ it when it is ready; it is closed again if it stays a draft for another 7 days.
 
 ## License
 
-By contributing, you agree to the [Contributor License Agreement](CLA.md), and your contributions
-are licensed under the [GNU General Public License, version 3 or later](../LICENSE).
+By contributing, you agree to the [Contributor License Agreement](https://github.com/DEEIX-AI/Winc/blob/HEAD/.github/CLA.md), and your contributions
+are licensed under the [GNU General Public License, version 3 or later](https://github.com/DEEIX-AI/Winc/blob/HEAD/LICENSE).

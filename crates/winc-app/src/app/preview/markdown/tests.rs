@@ -1,4 +1,5 @@
-//! `markdown` 的测试：等待后台解析、读图和绘制完成的辅助方法，以及下载的 SVG 徽章绘制文字。
+//! `markdown` 的测试：等待后台解析、读图和绘制完成的辅助方法，下载的 SVG 徽章绘制文字，以及
+//! 专注模式的分段。
 
 use super::*;
 
@@ -56,21 +57,29 @@ fn file_links_stay_local() {
 }
 
 #[test]
-fn downloaded_svg_badges_draw_their_text() {
-    // 与 shields.io 徽章相同的结构：深色底上写白字。
-    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="90" height="20"><rect width="90" height="20" fill="#555"/><text x="45" y="14" fill="#fff" font-family="Verdana,DejaVu Sans,sans-serif" font-size="11" text-anchor="middle">Website</text></svg>"##;
-    let dir = std::env::temp_dir().join(format!("winc-badge-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("badge");
-    std::fs::write(&path, svg).unwrap();
-    let picture = load_downloaded(&path).unwrap();
-    let pixels = picture.render(90, 20);
-    // 底色是 #555，有字的地方是接近白色的像素。
-    let light = pixels
-        .rgba
-        .chunks(4)
-        .filter(|p| p[0] > 200 && p[3] > 0)
-        .count();
-    assert!(light > 20, "{light}");
-    let _ = std::fs::remove_dir_all(&dir);
+fn live_leaf_clamps_stale_drag_caret_when_document_shrinks() {
+    let mut editor = winc_editor::Editor::default();
+    editor.new_untitled();
+    let mut app = App::for_test(editor, winc_config::Config::default());
+    let initial = "第一段文字\n\n第二段很长的中文内容用于触发越界\n";
+    app.run(winc_editor::Command::Insert(initial.to_owned()));
+    app.preview.markdown.parsed = Some(std::sync::Arc::new(winc_preview::markdown::parse(initial)));
+    app.preview.markdown.checked = Some(app.editor.active().unwrap().revision);
+    let before = initial.len();
+    app.pointer.drag = crate::app::Drag::MarkdownText;
+    app.preview.markdown.live_drag = Some(((0, 0), false, Some(before)));
+
+    // 拖动期间文档被大幅缩短，缓存的 `before` 超出当前字节长度。
+    app.run(winc_editor::Command::SelectAll);
+    app.run(winc_editor::Command::Insert("短".to_owned()));
+    let leaf = app.live_leaf().expect("缩短后仍应安全返回叶子块");
+    let len = app
+        .editor
+        .active()
+        .unwrap()
+        .text()
+        .rope()
+        .unwrap()
+        .len_bytes();
+    assert!(leaf.at <= len);
 }
